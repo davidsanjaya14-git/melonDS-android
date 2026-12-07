@@ -49,6 +49,7 @@ public:
     void releaseKey(u32 key);
     void syncRtcToSystem();
     int readAudioOutput(s16* buffer, int length);
+    int getAudioOutputSize();
     void setAudioOutputSkew(double skew);
     bool takeScreenshot();
     void loadCheats(std::list<Cheat> cheats);

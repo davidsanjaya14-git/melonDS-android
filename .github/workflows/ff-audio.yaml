@@ -1,0 +1,56 @@
+name: Build melonDS FF Audio APK
+
+on:
+  push:
+    branches: [ master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Apply core audio buffer patch
+        run: git -C melonDS-android-lib apply ../ff-audio/spu-buffer.patch
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: zulu
+          cache: gradle
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Build APK
+        run: |
+          echo "MELONDS_KEYSTORE=$GITHUB_WORKSPACE/ff-audio/keystore.jks" >> local.properties
+          echo "MELONDS_KEYSTORE_PASSWORD=melondsffaudio" >> local.properties
+          echo "MELONDS_KEY_ALIAS=melonds" >> local.properties
+          echo "MELONDS_KEY_PASSWORD=melondsffaudio" >> local.properties
+          chmod +x ./gradlew
+          ./gradlew :app:assembleGitHubNightlyRelease
+
+      - name: Publish APK as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/gitHubNightly/release/app-gitHub-nightly-release.apk melonDS-FF-Audio.apk
+          gh release delete ff-audio --yes --cleanup-tag || true
+          gh release create ff-audio melonDS-FF-Audio.apk \
+            --target "$GITHUB_SHA" \
+            --title "melonDS FF Audio" \
+            --notes "melonDS Android with fast-forward audio that speeds up (higher pitch) instead of crackling. Installs next to the Play Store version as 'melonDS Nightly'."
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: melonDS-FF-Audio
+          path: melonDS-FF-Audio.apk

@@ -47,7 +47,7 @@ jobs:
           gh release create ff-audio melonDS-FF-Audio.apk \
             --target "$GITHUB_SHA" \
             --title "melonDS FF Audio" \
-            --notes "melonDS Android with fast-forward audio that speeds up (higher pitch) instead of crackling. Installs next to the Play Store version as 'melonDS Nightly'."
+            --notes "melonDS Android with fast-forward audio that plays faster at normal pitch (time-stretch) instead of crackling. Installs next to the Play Store version as 'melonDS Nightly'."
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

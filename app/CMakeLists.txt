@@ -46,6 +46,7 @@ add_library(
         ${ANDROID-CPP}/NativeFrontBufferRenderer.cpp
         ${ANDROID-CPP}/NativeGlContext.cpp
         ${ANDROID-CPP}/OboeCallback.cpp
+        ${ANDROID-CPP}/TimeStretcher.cpp
         ${ANDROID-CPP}/OpenGLContext.cpp
         ${ANDROID-CPP}/PlatformAndroid.cpp
         ${ANDROID-CPP}/PlatformAndroid_AAC.cpp

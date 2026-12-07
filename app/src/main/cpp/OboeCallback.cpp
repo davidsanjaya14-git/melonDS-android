@@ -18,8 +18,10 @@ extern float fps;
 static constexpr int FF_MAX_READ_FRAMES = 16384;
 // Size of the core's original audio buffer (frames). Backlog beyond this at normal speed is dropped.
 static constexpr int NORMAL_MAX_BACKLOG_FRAMES = 2048;
-// Base audio backlog to keep while fast-forwarding (about two emulated frames at 48 kHz)
-static constexpr float FF_TARGET_BACKLOG_FRAMES = 1600.0f;
+// Base audio backlog to keep while fast-forwarding
+static constexpr float FF_TARGET_BACKLOG_FRAMES = 3648.0f; // ~2 emulated frames + one time-stretch grain and search window
+// Max audio (frames) allowed to queue in the time-stretcher
+static constexpr int FF_MAX_PENDING_FRAMES = 32768;
 // How long (output frames, 0.75 s) to wait after fast-forward starts before trusting the measured FPS
 static constexpr int FF_MEASUREMENT_DELAY_FRAMES = 36000;
 
@@ -70,6 +72,7 @@ OboeCallback::onAudioReady(oboe::AudioStream *stream, void *audioData, int32_t n
             ffSampleFrac = 0;
             ffSmoothedRatio = 0;
             ffElapsedFrames = 0;
+            ffStretcher.reset();
             discardAudioBacklog(currentInstance.get(), len * 2);
         }
         else if (currentInstance->getAudioOutputSize() > NORMAL_MAX_BACKLOG_FRAMES)
@@ -117,6 +120,22 @@ OboeCallback::onAudioReady(oboe::AudioStream *stream, void *audioData, int32_t n
 
 int OboeCallback::readFastForwardAudio(MelonDSAndroid::MelonInstance* instance, s16* out, int numFrames)
 {
+    // Move everything the core has produced into the time-stretcher, so the core's
+    // own buffer never overflows (which is what used to cause the crackling).
+    int available = instance->getAudioOutputSize();
+    while (available > 0)
+    {
+        int chunk = std::min(available, FF_MAX_READ_FRAMES);
+        int got = instance->readAudioOutput(ffBuffer.data(), chunk);
+        if (got < 1)
+            break;
+
+        ffStretcher.push(ffBuffer.data(), got);
+        available -= got;
+    }
+    // Safety net: never let more than ~0.7 s of audio pile up
+    ffStretcher.trimInput(FF_MAX_PENDING_FRAMES);
+
     // How fast is the game actually running? The measured FPS only refreshes every
     // 30 frames, so right after fast-forward starts, trust the configured multiplier.
     // After that, use the measured speed (capped at the multiplier) so slower devices
@@ -135,55 +154,26 @@ int OboeCallback::readFastForwardAudio(MelonDSAndroid::MelonInstance* instance, 
         speed = measuredSpeed;
     speed = std::clamp(speed, 1.0f, 8.0f);
 
-    // Steer the read rate by how much audio is queued, aiming at about two emulated
-    // frames of audio plus one callback. This keeps the queue from overflowing
-    // (crackle) or running dry (gaps) when the speed isn't perfectly steady.
-    int available = instance->getAudioOutputSize();
+    // Steer the playback speed by how much audio is queued so the queue neither
+    // grows (audio lagging behind) nor runs dry (gaps).
+    int pending = ffStretcher.pendingInputFrames();
     float targetBacklog = FF_TARGET_BACKLOG_FRAMES + (float) numFrames * speed;
-    float correction = 1.0f + 0.35f * (((float) available - targetBacklog) / targetBacklog);
+    float correction = 1.0f + 0.35f * (((float) pending - targetBacklog) / targetBacklog);
     correction = std::clamp(correction, 0.75f, 1.5f);
 
     float ratio = speed * correction;
     if (ffSmoothedRatio <= 0)
         ffSmoothedRatio = ratio;
     else
-        ffSmoothedRatio += (ratio - ffSmoothedRatio) * 0.15f; // smooth out pitch changes
+        ffSmoothedRatio += (ratio - ffSmoothedRatio) * 0.15f;
 
-    float wantFloat = (float) numFrames * ffSmoothedRatio + ffSampleFrac;
-    int want = (int) wantFloat;
-    ffSampleFrac = wantFloat - (float) want;
-    want = std::clamp(want, 1, FF_MAX_READ_FRAMES);
-
-    int got = instance->readAudioOutput(ffBuffer.data(), want);
-    if (got < 1)
+    // Time-stretch: plays `ffSmoothedRatio` times faster while keeping the normal pitch
+    int produced = ffStretcher.pull(out, numFrames, ffSmoothedRatio);
+    if (produced < 1)
         return 0;
 
-    // Squeeze `got` input frames into `numFrames` output frames. Each output frame
-    // is the average of the input frames it covers (a simple low-pass filter, so the
-    // sped-up sound isn't harsh).
-    const s16* in = ffBuffer.data();
-    double step = (double) got / (double) numFrames;
-
-    for (int i = 0; i < numFrames; i++)
-    {
-        int start = (int) (i * step);
-        int end = (int) ((i + 1) * step);
-        if (start >= got) start = got - 1;
-        if (end > got) end = got;
-        if (end <= start) end = start + 1;
-
-        s32 left = 0;
-        s32 right = 0;
-        for (int j = start; j < end; j++)
-        {
-            left += in[j * 2];
-            right += in[j * 2 + 1];
-        }
-
-        int count = end - start;
-        out[i * 2] = (s16) (left / count);
-        out[i * 2 + 1] = (s16) (right / count);
-    }
+    if (produced < numFrames)
+        memset(out + produced * 2, 0, (numFrames - produced) * sizeof(s16) * 2);
 
     return numFrames;
 }

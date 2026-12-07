@@ -5,6 +5,7 @@
 #include <fstream>
 #include <vector>
 #include "MelonInstance.h"
+#include "TimeStretcher.h"
 
 class OboeCallback : public oboe::AudioStreamCallback {
 private:
@@ -13,14 +14,14 @@ private:
     std::ostream* _recordingStream;
     float audioSampleFrac;
 
-    // Fast-forward audio: read more samples than the output needs and squeeze
-    // them into the output buffer, so the sound plays faster (higher pitch)
-    // instead of having chunks dropped (crackling).
+    // Fast-forward audio: time-stretch the extra audio so it plays faster at the
+    // normal pitch, instead of having chunks dropped (crackling).
     bool wasFastForwarding;
     float ffSampleFrac;
     float ffSmoothedRatio;
     int ffElapsedFrames;
     std::vector<melonDS::s16> ffBuffer;
+    TimeStretcher ffStretcher;
 
 public:
     std::weak_ptr<MelonDSAndroid::MelonInstance> activeInstance;

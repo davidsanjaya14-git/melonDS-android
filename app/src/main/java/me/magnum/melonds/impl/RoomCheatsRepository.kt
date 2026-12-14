@@ -44,8 +44,18 @@ class RoomCheatsRepository(private val context: Context, private val database: M
         }
     }
 
+    /**
+     * Finds the game entry for a ROM: the exact match (game code and header checksum) if there is one,
+     * otherwise the latest game with the same game code that has cheats. The fallback keeps cheats
+     * working when a ROM hack is updated, since every new version has a different header checksum.
+     */
+    private suspend fun findGameEntityForRom(romInfo: RomInfo): GameEntity? {
+        return database.gameDao().findGame(romInfo.gameCode, romInfo.headerChecksumString())
+            ?: database.gameDao().findLatestGameWithCheatsByCode(romInfo.gameCode)
+    }
+
     override suspend fun findGameForRom(romInfo: RomInfo): Game? {
-        return database.gameDao().findGame(romInfo.gameCode, romInfo.headerChecksumString())?.let {
+        return findGameEntityForRom(romInfo)?.let {
             Game(
                 it.id,
                 it.name,
@@ -95,7 +105,14 @@ class RoomCheatsRepository(private val context: Context, private val database: M
     }
 
     override suspend fun getRomEnabledCheats(romInfo: RomInfo): List<Cheat> {
-        return database.cheatDao().getEnabledRomCheats(romInfo.gameCode, romInfo.headerChecksumString()).map { cheat ->
+        val game = findGameEntityForRom(romInfo)
+        val enabledCheats = if (game?.id != null) {
+            database.cheatDao().getEnabledGameCheats(game.id)
+        } else {
+            database.cheatDao().getEnabledRomCheats(romInfo.gameCode, romInfo.headerChecksumString())
+        }
+
+        return enabledCheats.map { cheat ->
             Cheat(
                 cheat.id,
                 cheat.cheatDatabaseId,

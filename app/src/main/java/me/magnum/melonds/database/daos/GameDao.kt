@@ -20,6 +20,13 @@ interface GameDao {
     @Query("SELECT * FROM game WHERE game_code = :gameCode AND game_checksum = :gameChecksum")
     suspend fun findGame(gameCode: String, gameChecksum: String): GameEntity?
 
+    /**
+     * Most recently added game with this game code that has cheats. Used as a fallback when a ROM's
+     * header checksum changed (for example a new version of a ROM hack), so its cheats carry over.
+     */
+    @Query("SELECT * FROM game WHERE game_code = :gameCode AND id IN (SELECT DISTINCT game_id FROM cheat_folder) ORDER BY id DESC LIMIT 1")
+    suspend fun findLatestGameWithCheatsByCode(gameCode: String): GameEntity?
+
     @Transaction
     @Query("SELECT * FROM cheat_folder WHERE game_id = :gameId")
     fun getGameCheats(gameId: Long): Flow<List<CheatFolderWithCheats>>

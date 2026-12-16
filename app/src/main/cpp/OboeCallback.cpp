@@ -76,7 +76,7 @@ OboeCallback::onAudioReady(oboe::AudioStream *stream, void *audioData, int32_t n
             ffElapsedFrames = 0;
             ffStretcher.reset();
             discardAudioBacklog(currentInstance.get(), len * 2);
-            StereoRing& steadyRing = currentInstance->steadyMusicOutput();
+            MelonDSAndroid::StereoRing& steadyRing = currentInstance->steadyMusicOutput();
             steadyRing.drop(steadyRing.size());
             steadyWasActive = false;
             steadyPrimed = false;
@@ -139,7 +139,7 @@ int OboeCallback::readFastForwardAudio(MelonDSAndroid::MelonInstance* instance, 
             ffSmoothedRatio = 0;
         }
 
-        StereoRing& ring = instance->steadyMusicOutput();
+        MelonDSAndroid::StereoRing& ring = instance->steadyMusicOutput();
         int queued = ring.size();
         // Keep the music close to the game: never more than ~0.1 s queued
         if (queued > 4800)
@@ -175,7 +175,7 @@ int OboeCallback::readFastForwardAudio(MelonDSAndroid::MelonInstance* instance, 
         ffStretcher.reset();
         ffSmoothedRatio = 0;
         discardAudioBacklog(instance, 0);
-        StereoRing& ring = instance->steadyMusicOutput();
+        MelonDSAndroid::StereoRing& ring = instance->steadyMusicOutput();
         ring.drop(ring.size());
     }
 

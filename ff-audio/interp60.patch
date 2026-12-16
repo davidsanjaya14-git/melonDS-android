@@ -1,5 +1,5 @@
 diff --git a/src/GPU3D.cpp b/src/GPU3D.cpp
-index 1204741d..d883c640 100644
+index 1204741d..537483cb 100644
 --- a/src/GPU3D.cpp
 +++ b/src/GPU3D.cpp
 @@ -187,6 +187,7 @@ void GPU3D::ResetRenderingState() noexcept
@@ -138,7 +138,7 @@ index 1204741d..d883c640 100644
      CurrentRenderer->RenderFrame(gpu);
  }
  
-@@ -3005,5 +3072,434 @@ Renderer3D::Renderer3D(bool Accelerated)
+@@ -3005,5 +3072,454 @@ Renderer3D::Renderer3D(bool Accelerated)
  : Accelerated(Accelerated)
  { }
  
@@ -211,6 +211,20 @@ index 1204741d..d883c640 100644
 +        s64 dy = ((s64)b.Vertices[i].Position[1] - a.Vertices[i].Position[1]) * 512 / w - ry;
 +        total += (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
 +    }
++    return total;
++}
++
++// Difference in texture coordinates (1/16 texel units). Tiles of a repeated floor share a
++// shape but sit at different spots in the texture, so this tells twins apart.
++s64 InterpTexDiff(const InterpRaw& a, const InterpRaw& b, int nverts)
++{
++    s64 total = 0;
++    for (int i = 0; i < nverts; i++)
++        for (int c = 0; c < 2; c++)
++        {
++            const int d = a.Vertices[i].TexCoords[c] - b.Vertices[i].TexCoords[c];
++            total += d < 0 ? -d : d;
++        }
 +    return total;
 +}
 +
@@ -344,7 +358,7 @@ index 1204741d..d883c640 100644
 +        const s64 limit = nverts * (12 + speed / 2);
 +        // First the polygon that follows the last partner: within an object the two lists
 +        // run in step.
-+        if (ia < rawPrev.size() && InterpSameKind(rawPrev[ia], cur))
++        if (ia < rawPrev.size() && InterpSameKind(rawPrev[ia], cur) && InterpTexDiff(rawPrev[ia], cur, nverts) == 0)
 +        {
 +            s64 mx, my;
 +            if (movedWithScene(rawPrev[ia], cur, nverts) ||
@@ -359,13 +373,15 @@ index 1204741d..d883c640 100644
 +        const KindEntry highKey { cur.PolygonMode, cur.TexParam, cur.TexPalette, 0xFFFFFFFFu };
 +        const auto kindBegin = std::lower_bound(kinds.begin(), kinds.end(), lowKey, kindLess);
 +        const auto kindEnd = std::upper_bound(kindBegin, kinds.end(), highKey, kindLess);
++        s64 bestScore = -1;
 +        const KindEntry fromKey { cur.PolygonMode, cur.TexParam, cur.TexPalette, (u32)ia };
 +        for (auto it = std::lower_bound(kindBegin, kindEnd, fromKey, kindLess);
-+             bestMove < 0 && it != kindEnd && it->Index < ia + 512; ++it)
++             bestMove != 0 && it != kindEnd && it->Index < ia + 512; ++it)
 +        {
 +            const size_t k = it->Index;
 +            if (!InterpSameKind(rawPrev[k], cur)) continue;
-+            if (movedWithScene(rawPrev[k], cur, nverts))
++            const s64 tex = InterpTexDiff(rawPrev[k], cur, nverts);
++            if (tex == 0 && movedWithScene(rawPrev[k], cur, nverts))
 +            {
 +                bestMove = 0;
 +                bestIndex = k;
@@ -373,20 +389,24 @@ index 1204741d..d883c640 100644
 +            }
 +            s64 mx, my;
 +            if (!InterpMovement(rawPrev[k], cur, nverts, mx, my)) continue;
-+            s64 m = InterpUnlike(rawPrev[k], cur, nverts, sceneX, sceneY);
++            const s64 m = InterpUnlike(rawPrev[k], cur, nverts, sceneX, sceneY);
 +            if (m > limit) continue;
-+            if (bestMove < 0 || m < bestMove)
++            // Rank by movement, with a twin that sits elsewhere in the texture ranked lower.
++            const s64 score = m + tex / 8;
++            if (bestScore < 0 || score < bestScore)
 +            {
++                bestScore = score;
 +                bestMove = m;
 +                bestIndex = k;
-+                if (m <= nverts * 6) break;
++                if (m <= nverts * 6 && tex == 0) break;
 +            }
 +        }
 +        if (bestMove < 0 && haveClip)
 +            for (auto it = kindBegin; it != kindEnd; ++it)
 +            {
 +                const size_t k = it->Index;
-+                if ((k < ia || k >= ia + 512) && InterpSameKind(rawPrev[k], cur) && movedWithScene(rawPrev[k], cur, nverts))
++                if ((k < ia || k >= ia + 512) && InterpSameKind(rawPrev[k], cur) &&
++                    InterpTexDiff(rawPrev[k], cur, nverts) == 0 && movedWithScene(rawPrev[k], cur, nverts))
 +                {
 +                    bestMove = 0;
 +                    bestIndex = k;
@@ -415,8 +435,8 @@ index 1204741d..d883c640 100644
 +        RawCurrent.clear();
 +        RawPrevious.clear();
 +    }
-+}
-+
+ }
+ 
 +void GPU3D::InterpRestoreReal() noexcept
 +{
 +    if (!InterpListActive) return;
@@ -570,8 +590,8 @@ index 1204741d..d883c640 100644
 +    CurPolygonRAM = savedPolygonRAM;
 +
 +    InterpPending = InterpNumPolygons != 0;
- }
- 
++}
++
 +}
 diff --git a/src/GPU3D.h b/src/GPU3D.h
 index 8cc2c884..22e55c24 100644

@@ -222,6 +222,18 @@ void SoundCommandWatcher::detect()
     }
 }
 
+bool SoundCommandWatcher::songSounding() const
+{
+    if (!idsAt(players)) return true; // (players not found: nothing to wait on)
+    for (int p = 0; p < 16; p++)
+    {
+        if (!(musicOn >> p & 1)) continue;
+        const u8* pl = players + p * 0x24;
+        if ((pl[0] & 1) && !(pl[0] & 4) && playerTracks(players, p) >= 4) return true;
+    }
+    return false;
+}
+
 void SoundCommandWatcher::setMuted(bool on)
 {
     if (on == muted) return;
@@ -375,6 +387,7 @@ void SteadyMusic::update(bool wanted, int audioInterpolation)
         if (event != watcher.musicEvent)
         {
             event = watcher.musicEvent;
+            notSoundingFrames = 0;
             // A new song is followed once the music has held still for a second of the game's
             // time: a jingle (an item, a trainer's eyes meeting yours) is over by then and is
             // heard from the game itself, sped up, as the effects are.
@@ -386,6 +399,13 @@ void SteadyMusic::update(bool wanted, int audioInterpolation)
         {
             if (wait > 0)
                 wait--;
+            else if (!watcher.songSounding())
+            {
+                // Not yet: the song has been prepared but not started, or is paused. Taken
+                // only once it plays in the game, else the copy waits for a start it never hears.
+                if (++notSoundingFrames >= NotSoundingGiveUpFrames)
+                    gaveUp = true;
+            }
             else if (!begin())
                 gaveUp = true;
             else
@@ -549,6 +569,10 @@ void SteadyMusic::mirrorVolumes()
         const s16 silent = -32768;
         for (int p = 0; p < 16; p++)
         {
+            if (watcher.musicOn >> p & 1)
+                // (The player's own volume byte too: a song brought in slowly by the game
+                // otherwise stayed at its starting volume in the copy.)
+                mine[p * 0x24 + 5] = livePlayers[p * 0x24 + 5];
             if (watcher.mutedPlayers >> p & 1)
                 memcpy(mine + p * 0x24 + 6, &watcher.gameVolume[p], 2);
             else if (watcher.musicOn >> p & 1)

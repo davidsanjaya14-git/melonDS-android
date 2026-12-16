@@ -48,6 +48,8 @@ public:
     // While steady music plays, the game's own songs are silenced (so its sound is just the
     // effects), and given back their volume after. gameVolume: what the game last asked for.
     void setMuted(bool on);
+    // Whether one of the songs is playing in the game now (started, and not paused)
+    bool songSounding() const;
     void applyMute();
     melonDS::s16 gameVolume[16] = {};
     melonDS::u32 mutedPlayers = 0;
@@ -119,8 +121,11 @@ private:
 
     static constexpr int SettleFrames = 60;
     // Copy frames in a row with nothing to hear before giving the game's own sound back
-    static constexpr int SilentGiveUpFrames = 90;
+    static constexpr int SilentGiveUpFrames = 45;
     int silentFrames = 0;
+    // Game frames to wait for a new song to start playing before leaving it to the game
+    static constexpr int NotSoundingGiveUpFrames = 600;
+    int notSoundingFrames = 0;
     bool playing = false;
     bool gaveUp = false;
     int wait = 0;

@@ -1,0 +1,28 @@
+diff --git a/src/NDS.cpp b/src/NDS.cpp
+index 25a3c0bd..e765a13c 100644
+--- a/src/NDS.cpp
++++ b/src/NDS.cpp
+@@ -3577,6 +3577,7 @@ void NDS::ARM9IOWrite32(u32 addr, u32 val)
+                 IPCFIFO9.Write(val);
+                 if ((IPCFIFOCnt7 & 0x0400) && wasempty)
+                     SetIRQ(1, IRQ_IPCRecv);
++                if (IPCSendHook) IPCSendHook(IPCSendUser, val);
+             }
+         }
+         return;
+diff --git a/src/NDS.h b/src/NDS.h
+index 17e656e9..ae139513 100644
+--- a/src/NDS.h
++++ b/src/NDS.h
+@@ -268,6 +268,11 @@ public: // TODO: Encapsulate the rest of these members
+     u64 ARM7Timestamp, ARM7Target;
+     u32 ARM9ClockShift;
+ 
++    // Called with each word the main processor sends the sound processor through the IPC FIFO
++    // (fast forward's steady music watches the game's sound commands). Not part of the state.
++    void (*IPCSendHook)(void* user, u32 word) = nullptr;
++    void* IPCSendUser = nullptr;
++
+     u32 IME[2];
+     u32 IE[2];
+     u32 IF[2];

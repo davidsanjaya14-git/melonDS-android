@@ -22,6 +22,9 @@ private:
     int ffElapsedFrames;
     std::vector<melonDS::s16> ffBuffer;
     TimeStretcher ffStretcher;
+    // Steady fast forward music: the copy console's song at normal speed (SteadyMusic.h)
+    bool steadyWasActive;
+    bool steadyPrimed;
 
 public:
     std::weak_ptr<MelonDSAndroid::MelonInstance> activeInstance;

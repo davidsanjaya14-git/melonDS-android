@@ -9,6 +9,14 @@
             app:iconSpaceReserved="false"
             android:defaultValue="true" />
 
+    <SwitchPreference
+            android:key="steady_ff_music"
+            android:title="@string/steady_ff_music"
+            android:summary="@string/steady_ff_music_summary"
+            android:dependency="sound_enabled"
+            app:iconSpaceReserved="false"
+            android:defaultValue="false" />
+
     <ListPreference
             android:key="audio_interpolation"
             android:title="@string/interpolation"

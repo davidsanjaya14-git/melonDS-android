@@ -126,6 +126,7 @@ MelonInstance::MelonInstance(int instanceId, std::shared_ptr<EmulatorConfigurati
     {
         nds = new NDS(std::move(*args), this);
     }
+    steadyMusic.attach(nds);
 
     if (configuration->userInternalFirmwareAndBios)
     {
@@ -156,6 +157,7 @@ MelonInstance::~MelonInstance()
 {
     frameQueue.clear();
     net->UnregisterInstance(instanceId);
+    steadyMusic.detach();
     delete nds;
 }
 
@@ -342,6 +344,7 @@ void MelonInstance::start()
 void MelonInstance::reset()
 {
     nds->Reset();
+    steadyMusic.reset();
     setBatteryLevels();
     setDateTime();
 
@@ -435,6 +438,8 @@ u32 MelonInstance::runFrame()
     }
     u32 nLines = nds->RunFrame();
     retroAchievementsManager->FrameUpdate();
+    steadyMusic.update(currentConfiguration->steadyFastForwardMusic && currentConfiguration->audioSettings.soundEnabled && isFastForwardEnabled,
+                       currentConfiguration->audioSettings.audioInterpolation);
 
     if (!isRendererAccelerated)
     {
@@ -654,6 +659,7 @@ bool MelonInstance::loadState(Savestate* state)
 
     if (nds->DoSavestate(state))
     {
+        steadyMusic.reset();
         setBatteryLevels();
         setDateTime();
         return true;

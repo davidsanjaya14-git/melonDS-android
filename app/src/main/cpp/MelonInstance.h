@@ -9,6 +9,7 @@
 #include "MelonDS.h"
 #include "SaveManager.h"
 #include "RewindManager.h"
+#include "SteadyMusic.h"
 #include "renderer/FrameQueue.h"
 #include "renderer/Renderer.h"
 #include "renderer/ScreenshotRenderer.h"
@@ -51,6 +52,8 @@ public:
     int readAudioOutput(s16* buffer, int length);
     int getAudioOutputSize();
     void setAudioOutputSkew(double skew);
+    bool isSteadyMusicActive() { return steadyMusic.isActive(); }
+    StereoRing& steadyMusicOutput() { return steadyMusic.output(); }
     bool takeScreenshot();
     void loadCheats(std::list<Cheat> cheats);
     int sendNetPacket(u8* data, int length);
@@ -102,6 +105,7 @@ private:
     Renderer currentRenderer;
     bool isRenderConfigurationDirty;
     int frame;
+    SteadyMusic steadyMusic;
 };
 
 }

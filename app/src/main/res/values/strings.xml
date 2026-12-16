@@ -226,6 +226,8 @@
     <string name="external_layout_restore_success">External layout restored.</string>
     <string name="external_layout_restore_error">Failed to restore external layout</string>
     <string name="threaded_rendering">Threaded rendering</string>
+    <string name="steady_ff_music">Steady fast forward music</string>
+    <string name="steady_ff_music_summary">While fast forwarding, play the game\'s music at normal speed and pitch (music only, no sound effects). Falls back to the sped-up sound when it can\'t follow the song.</string>
     <string name="frame_interpolation">60 FPS (3D frame interpolation)</string>
     <string name="frame_interpolation_summary">Draws an in-between 3D frame for games that run at 30 FPS. Off during fast forward. May cause small visual glitches.</string>
     <string name="fps_counter_position">FPS counter position</string>

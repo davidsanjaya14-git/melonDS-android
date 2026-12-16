@@ -47,6 +47,7 @@ add_library(
         ${ANDROID-CPP}/NativeGlContext.cpp
         ${ANDROID-CPP}/OboeCallback.cpp
         ${ANDROID-CPP}/TimeStretcher.cpp
+        ${ANDROID-CPP}/SteadyMusic.cpp
         ${ANDROID-CPP}/OpenGLContext.cpp
         ${ANDROID-CPP}/PlatformAndroid.cpp
         ${ANDROID-CPP}/PlatformAndroid_AAC.cpp

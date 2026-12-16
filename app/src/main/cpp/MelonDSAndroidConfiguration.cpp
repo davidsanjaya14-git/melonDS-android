@@ -100,6 +100,10 @@ MelonDSAndroid::EmulatorConfiguration MelonDSAndroidConfiguration::buildEmulator
         jfieldID frameInterpolationField = env->GetFieldID(rendererConfigurationClass, "frameInterpolation", "Z");
         finalEmulatorConfiguration.frameInterpolation = frameInterpolationField && env->GetBooleanField(rendererConfigurationObject, frameInterpolationField);
     }
+    {
+        jfieldID steadyMusicField = env->GetFieldID(emulatorConfigurationClass, "steadyFastForwardMusic", "Z");
+        finalEmulatorConfiguration.steadyFastForwardMusic = steadyMusicField && env->GetBooleanField(emulatorConfiguration, steadyMusicField);
+    }
     return finalEmulatorConfiguration;
 }
 

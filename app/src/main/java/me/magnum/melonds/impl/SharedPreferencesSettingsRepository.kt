@@ -173,6 +173,7 @@ class SharedPreferencesSettingsRepository(
             micSource = getMicSource(),
             firmwareConfiguration = getFirmwareConfiguration(),
             rendererConfiguration = renderConfigurationFlow.first(),
+            steadyFastForwardMusic = preferences.getBoolean("steady_ff_music", false),
         )
     }
 

@@ -1,5 +1,5 @@
 diff --git a/src/GPU3D.cpp b/src/GPU3D.cpp
-index 1204741d..537483cb 100644
+index 1204741d..4a977673 100644
 --- a/src/GPU3D.cpp
 +++ b/src/GPU3D.cpp
 @@ -187,6 +187,7 @@ void GPU3D::ResetRenderingState() noexcept
@@ -138,7 +138,7 @@ index 1204741d..537483cb 100644
      CurrentRenderer->RenderFrame(gpu);
  }
  
-@@ -3005,5 +3072,454 @@ Renderer3D::Renderer3D(bool Accelerated)
+@@ -3005,5 +3072,487 @@ Renderer3D::Renderer3D(bool Accelerated)
  : Accelerated(Accelerated)
  { }
  
@@ -160,6 +160,11 @@ index 1204741d..537483cb 100644
 +{
 +    std::vector<s32> Partner;
 +    std::vector<u8> KeepStrip;
++    // Unpaired polygons of a kind whose other polygons moved with the scene (a floor tile that
++    // found no partner) are moved by half the scene's movement, so they stay with their
++    // neighbours instead of jumping ahead to the new frame.
++    std::vector<u8> SceneShift;
++    s64 ClipMove[4] = { 0, 0, 0, 0 };
 +    u32 Matched = 0;
 +};
 +
@@ -421,6 +426,28 @@ index 1204741d..537483cb 100644
 +        out.KeepStrip[ci] = keepStrip ? 1 : 0;
 +        if (pairIndex >= 0) out.Matched++;
 +    }
++
++    out.SceneShift.assign(rawCur.size(), 0);
++    for (int c = 0; c < 4; c++) out.ClipMove[c] = clipMove[c];
++    if (haveClip)
++    {
++        std::vector<u64> worldKinds;
++        auto kindOf = [](const InterpRaw& p) -> u64 {
++            return ((u64)p.TexParam << 32) ^ ((u64)p.TexPalette << 8) ^ (p.PolygonMode & 0xFF);
++        };
++        for (size_t ci = 0; ci < rawCur.size(); ci++)
++        {
++            const s32 k = out.Partner[ci];
++            if (k < 0) continue;
++            const int nverts = (rawCur[ci].PolygonMode & 0x1) ? 4 : 3;
++            if (movedWithScene(rawPrev[k], rawCur[ci], nverts)) worldKinds.push_back(kindOf(rawCur[ci]));
++        }
++        std::sort(worldKinds.begin(), worldKinds.end());
++        worldKinds.erase(std::unique(worldKinds.begin(), worldKinds.end()), worldKinds.end());
++        for (size_t ci = 0; ci < rawCur.size(); ci++)
++            if (out.Partner[ci] < 0 && std::binary_search(worldKinds.begin(), worldKinds.end(), kindOf(rawCur[ci])))
++                out.SceneShift[ci] = 1;
++    }
 +}
 +}
 +
@@ -500,7 +527,13 @@ index 1204741d..537483cb 100644
 +        const bool keepStrip = pairing.KeepStrip[ci] != 0;
 +        const s32 partner = pairing.Partner[ci];
 +        u32 polyAttr = cur.PolygonAttr;
-+        if (partner >= 0 && (size_t)partner < RawPrevious.size())
++        if (partner < 0 && pairing.SceneShift[ci])
++        {
++            for (int i = 0; i < nverts; i++)
++                for (int c = 0; c < 4; c++)
++                    TempVertexBuffer[i].Position[c] = (s32)(TempVertexBuffer[i].Position[c] - pairing.ClipMove[c] / 2);
++        }
++        else if (partner >= 0 && (size_t)partner < RawPrevious.size())
 +        {
 +            const RawPolygon* prev = &RawPrevious[partner];
 +            // Texture coordinates that all moved alike by at least the polygon's own size in

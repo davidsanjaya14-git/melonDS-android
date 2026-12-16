@@ -25,6 +25,7 @@ private:
     // Steady fast forward music: the copy console's song at normal speed (SteadyMusic.h)
     bool steadyWasActive;
     bool steadyPrimed;
+    std::vector<melonDS::s16> steadyBuffer;
 
 public:
     std::weak_ptr<MelonDSAndroid::MelonInstance> activeInstance;
@@ -37,6 +38,7 @@ public:
 private:
     int getNumSamplesOut(int len);
     int readFastForwardAudio(MelonDSAndroid::MelonInstance* instance, melonDS::s16* out, int numFrames);
+    int stretchGameAudio(MelonDSAndroid::MelonInstance* instance, melonDS::s16* out, int numFrames);
     void discardAudioBacklog(MelonDSAndroid::MelonInstance* instance, int keepFrames);
 };
 

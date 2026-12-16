@@ -48,6 +48,11 @@ void SoundCommandWatcher::detach()
 void SoundCommandWatcher::resumed()
 {
     std::fill(seen, seen + 16, false);
+    // (A state saved while the songs were silenced has them silent: given back their volume
+    // once the players are found again.)
+    muted = false;
+    mutedPlayers = 0;
+    fixAfterLoad = true;
     players = nullptr;
     searchWait = 0;
     streamChannels = sampleChannels = 0;
@@ -95,17 +100,29 @@ void SoundCommandWatcher::commands(u32 cmd)
     for (int guard = 0; nds && inMain(cmd) && guard < 256; guard++)
     {
         const u32 id = read32(cmd + 4);
-        const u32 a0 = read32(cmd + 8), a1 = read32(cmd + 12), a2 = read32(cmd + 16);
+        const u32 a0 = read32(cmd + 8), a1 = read32(cmd + 12), a2 = read32(cmd + 16), a3 = read32(cmd + 20);
         if ((id == 0x00 || id == 0x02) && a0 < 16) // START_SEQ, PREPARE_SEQ
         {
             const bool music = tracks(a1, a2) >= 4; // songs open 4 or more tracks, effects and cries fewer
             seen[a0] = true;
+            gameVolume[a0] = 0; // (the sound processor starts a player at full: PlayerInit)
+            mutedPlayers &= ~(1u << a0);
             if (music) { musicOn |= 1u << a0; musicEvent++; }
             else if (musicOn >> a0 & 1) { musicOn &= ~(1u << a0); musicEvent++; }
         }
         else if (id == 0x01 && a0 < 16) // STOP_SEQ
         {
             if (musicOn >> a0 & 1) { musicOn &= ~(1u << a0); musicEvent++; }
+            mutedPlayers &= ~(1u << a0);
+        }
+        else if (id == 0x06 && a0 < 16 && a1 == 6 && a3 == 2) // PLAYER_PARAM: the player's volume
+        {
+            gameVolume[a0] = (s16) a2;
+            if (muted && (musicOn >> a0 & 1))
+            {
+                const u32 silent = (u16) -32768;
+                memcpy(ram(cmd + 16), &silent, 4);
+            }
         }
         // START_PREPARED_SEQ, PAUSE_SEQ on a song's player: the copy takes the game's state again
         // (a song paused for a jingle or a battle and going on again stays paused in the copy,
@@ -168,6 +185,21 @@ void SoundCommandWatcher::detect()
         players = findPlayers();
         if (!players) { searchWait = 120; return; }
     }
+    if (fixAfterLoad)
+    {
+        fixAfterLoad = false;
+        for (int p = 0; p < 16; p++)
+        {
+            u8* pl = players + p * 0x24;
+            s16 v;
+            memcpy(&v, pl + 6, 2);
+            if ((pl[0] & 1) && playerTracks(players, p) >= 4 && v == -32768)
+            {
+                const s16 full = 0;
+                memcpy(pl + 6, &full, 2);
+            }
+        }
+    }
     for (int p = 0; p < 16; p++)
     {
         const u8* pl = players + p * 0x24;
@@ -180,6 +212,40 @@ void SoundCommandWatcher::detect()
         if (music) musicOn |= 1u << p; else musicOn &= ~(1u << p);
         musicEvent++;
     }
+}
+
+void SoundCommandWatcher::setMuted(bool on)
+{
+    if (on == muted) return;
+    if (on)
+    {
+        if (!players || !playersAt(players)) return; // (not yet: the songs stay as they are)
+        // The volume the songs have now, to give back after.
+        for (int p = 0; p < 16; p++)
+            if (musicOn >> p & 1)
+                memcpy(&gameVolume[p], players + p * 0x24 + 6, 2);
+        muted = true;
+        applyMute();
+        return;
+    }
+    muted = false;
+    if (players && playersAt(players))
+        for (int p = 0; p < 16; p++)
+            if (mutedPlayers >> p & 1)
+                memcpy(players + p * 0x24 + 6, &gameVolume[p], 2);
+    mutedPlayers = 0;
+}
+
+void SoundCommandWatcher::applyMute()
+{
+    if (!muted || !players || !playersAt(players)) return;
+    const s16 silent = -32768;
+    for (int p = 0; p < 16; p++)
+        if (musicOn >> p & 1)
+        {
+            memcpy(players + p * 0x24 + 6, &silent, 2);
+            mutedPlayers |= 1u << p;
+        }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -314,6 +380,7 @@ void SteadyMusic::update(bool wanted, int audioInterpolation)
 
     if (!playing)
     {
+        watcher.setMuted(false);
         due = lastMs = 0;
         active.store(false, std::memory_order_release);
         return;
@@ -331,6 +398,8 @@ void SteadyMusic::update(bool wanted, int audioInterpolation)
         findWait = 120;
     }
     mirrorVolumes();
+    watcher.setMuted(true);
+    watcher.applyMute();
 
     // The copy runs at the wall clock's pace, however fast the game goes.
     const double now = nowMs();
@@ -445,7 +514,9 @@ void SteadyMusic::mirrorVolumes()
         const s16 silent = -32768;
         for (int p = 0; p < 16; p++)
         {
-            if (watcher.musicOn >> p & 1)
+            if (watcher.mutedPlayers >> p & 1)
+                memcpy(mine + p * 0x24 + 6, &watcher.gameVolume[p], 2);
+            else if (watcher.musicOn >> p & 1)
                 memcpy(mine + p * 0x24 + 6, livePlayers + p * 0x24 + 6, 2);
             else if (SoundCommandWatcher::playerTracks(mine, p) < 4)
                 memcpy(mine + p * 0x24 + 6, &silent, 2);
@@ -469,6 +540,7 @@ void SteadyMusic::quietChannels(u32 channels)
 
 void SteadyMusic::end()
 {
+    watcher.setMuted(false);
     playing = false;
     active.store(false, std::memory_order_release);
 }

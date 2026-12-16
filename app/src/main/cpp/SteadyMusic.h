@@ -42,6 +42,13 @@ public:
     melonDS::u32 streamChannels = 0, sampleChannels = 0;
     melonDS::u8* players = nullptr;
 
+    // While steady music plays, the game's own songs are silenced (so its sound is just the
+    // effects), and given back their volume after. gameVolume: what the game last asked for.
+    void setMuted(bool on);
+    void applyMute();
+    melonDS::s16 gameVolume[16] = {};
+    melonDS::u32 mutedPlayers = 0;
+
 private:
     static void onSend(void* user, melonDS::u32 word);
     void commands(melonDS::u32 cmd);
@@ -53,6 +60,8 @@ private:
     melonDS::NDS* nds = nullptr;
     bool seen[16] = {};
     unsigned searchWait = 0;
+    bool muted = false;
+    bool fixAfterLoad = false;
 };
 
 // A small single-producer/single-consumer queue of stereo frames.

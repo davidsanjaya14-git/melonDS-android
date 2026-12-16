@@ -34,6 +34,7 @@ OboeCallback::OboeCallback(int volume, void (*onErrorCallback)(void), std::ostre
     steadyWasActive = false;
     steadyPrimed = false;
     ffBuffer.resize(FF_MAX_READ_FRAMES * 2);
+    steadyBuffer.resize(FF_MAX_READ_FRAMES * 2);
 }
 
 oboe::DataCallbackResult
@@ -126,59 +127,54 @@ OboeCallback::onAudioReady(oboe::AudioStream *stream, void *audioData, int32_t n
 
 int OboeCallback::readFastForwardAudio(MelonDSAndroid::MelonInstance* instance, s16* out, int numFrames)
 {
-    if (instance->isSteadyMusicActive())
+    const bool steady = instance->isSteadyMusicActive();
+
+    // The game's own sound, time-stretched (with steady music on, the game's songs are muted in
+    // it, so this is just its sound effects: menus, items, moves, cries).
+    int produced = stretchGameAudio(instance, out, numFrames);
+    if (produced < 1)
+        memset(out, 0, numFrames * sizeof(s16) * 2);
+
+    MelonDSAndroid::StereoRing& ring = instance->steadyMusicOutput();
+    if (!steady)
     {
-        // Steady music: the song plays at normal speed from the copy console; the game's own
-        // sped-up sound is not played.
-        discardAudioBacklog(instance, 0);
-        if (!steadyWasActive)
+        if (steadyWasActive)
         {
-            steadyWasActive = true;
+            steadyWasActive = false;
             steadyPrimed = false;
-            ffStretcher.reset();
-            ffSmoothedRatio = 0;
+            ring.drop(ring.size());
         }
+        return produced;
+    }
+    steadyWasActive = true;
 
-        MelonDSAndroid::StereoRing& ring = instance->steadyMusicOutput();
-        int queued = ring.size();
-        // Keep the music close to the game: never more than ~0.1 s queued
-        if (queued > 4800)
-        {
-            ring.drop(queued - 2400);
-            queued = 2400;
-        }
-        // Start once a little has queued, so the first callbacks don't run dry
-        if (!steadyPrimed)
-        {
-            if (queued < numFrames + 1600)
-            {
-                memset(out, 0, numFrames * sizeof(s16) * 2);
-                return numFrames;
-            }
-            steadyPrimed = true;
-        }
-
-        int got = ring.read(out, numFrames);
-        if (got < numFrames)
-        {
-            memset(out + got * 2, 0, (numFrames - got) * sizeof(s16) * 2);
-            steadyPrimed = false;
-        }
-        return numFrames;
+    // The song at normal speed from the copy console, mixed in
+    int queued = ring.size();
+    // Keep the music close to the game: never more than ~0.1 s queued
+    if (queued > 4800)
+    {
+        ring.drop(queued - 2400);
+        queued = 2400;
+    }
+    // Start once a little has queued, so the first callbacks don't run dry
+    if (!steadyPrimed)
+    {
+        if (queued < numFrames + 1600)
+            return numFrames;
+        steadyPrimed = true;
     }
 
-    if (steadyWasActive)
-    {
-        // Back to the time-stretched game sound (no song, or a song the copy can't follow)
-        steadyWasActive = false;
+    int want = std::min(numFrames, (int) steadyBuffer.size() / 2);
+    int got = ring.read(steadyBuffer.data(), want);
+    for (int i = 0; i < got * 2; i++)
+        out[i] = (s16) std::clamp((int) out[i] + (int) steadyBuffer[i], -32768, 32767);
+    if (got < want)
         steadyPrimed = false;
-        ffStretcher.reset();
-        ffSmoothedRatio = 0;
-        discardAudioBacklog(instance, 0);
-        MelonDSAndroid::StereoRing& ring = instance->steadyMusicOutput();
-        ring.drop(ring.size());
-    }
+    return numFrames;
+}
 
+int OboeCallback::stretchGameAudio(MelonDSAndroid::MelonInstance* instance, s16* out, int numFrames)
+{
     // Move everything the core has produced into the time-stretcher, so the core's
     // own buffer never overflows (which is what used to cause the crackling).
     int available = instance->getAudioOutputSize();

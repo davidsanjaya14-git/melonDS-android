@@ -34,6 +34,9 @@ public:
     void detect();
 
     static bool playersAt(const melonDS::u8* m);
+    // Looser check of players already found: only their ids (their flags can hold more bits
+    // than at rest, as during a battle).
+    static bool idsAt(const melonDS::u8* m);
     static int playerTracks(const melonDS::u8* players, int p);
     melonDS::u8* findPlayers();
 
@@ -61,6 +64,7 @@ private:
     bool seen[16] = {};
     unsigned searchWait = 0;
     bool muted = false;
+    melonDS::u8* mutedAt = nullptr;
     bool fixAfterLoad = false;
 };
 
@@ -113,6 +117,10 @@ private:
     StereoRing ring;
     std::atomic<bool> active { false };
 
+    static constexpr int SettleFrames = 60;
+    // Copy frames in a row with nothing to hear before giving the game's own sound back
+    static constexpr int SilentGiveUpFrames = 90;
+    int silentFrames = 0;
     bool playing = false;
     bool gaveUp = false;
     int wait = 0;

@@ -28,6 +28,13 @@
             app:iconSpaceReserved="false"
             android:defaultValue="true" />
 
+    <SwitchPreference
+            android:key="enable_frame_interpolation"
+            android:title="@string/frame_interpolation"
+            android:summary="@string/frame_interpolation_summary"
+            app:iconSpaceReserved="false"
+            android:defaultValue="false" />
+
     <ListPreference
             android:key="video_filtering"
             android:title="@string/filter"

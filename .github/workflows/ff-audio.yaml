@@ -17,8 +17,10 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Apply core audio buffer patch
-        run: git -C melonDS-android-lib apply ../ff-audio/spu-buffer.patch
+      - name: Apply core patches
+        run: |
+          git -C melonDS-android-lib apply ../ff-audio/spu-buffer.patch
+          git -C melonDS-android-lib apply ../ff-audio/interp60.patch
 
       - uses: actions/setup-java@v4
         with:
@@ -47,7 +49,7 @@ jobs:
           gh release create ff-audio melonDS-FF-Audio.apk \
             --target "$GITHUB_SHA" \
             --title "melonDS FF Audio" \
-            --notes "melonDS Android with fast-forward audio that plays faster at normal pitch (time-stretch) instead of crackling, and cheats that carry over when a ROM hack is updated (matched by game code when the header checksum changes). Installs next to the Play Store version as 'melonDS Nightly'."
+            --notes "melonDS Android with fast-forward audio that plays faster at normal pitch (time-stretch) instead of crackling, and cheats that carry over when a ROM hack is updated (matched by game code when the header checksum changes), and an optional 60 FPS mode (Settings > Video > 60 FPS) that draws an in-between 3D frame for 30 FPS games, ported from NoSplitNX. Installs next to the Play Store version as 'melonDS Nightly'."
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

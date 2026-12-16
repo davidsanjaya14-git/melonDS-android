@@ -85,6 +85,7 @@ typedef struct
     SdCardSettings dsiSdCardSettings;
     SdCardSettings dldiSdCardSettings;
     Renderer renderer;
+    bool frameInterpolation = false;
 } EmulatorConfiguration;
 
 }

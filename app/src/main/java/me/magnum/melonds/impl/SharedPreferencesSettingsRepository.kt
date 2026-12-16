@@ -104,6 +104,8 @@ class SharedPreferencesSettingsRepository(
             getVideoInternalResolutionScaling(),
         ) { renderer, filtering, threadedRenderingEnabled, renderStrategy, resolutionScaling ->
             RendererConfiguration(renderer, filtering, threadedRenderingEnabled, renderStrategy, resolutionScaling)
+        }.combine(isFrameInterpolationEnabled()) { configuration, frameInterpolation ->
+            configuration.copy(frameInterpolation = frameInterpolation)
         }.conflate().shareIn(preferencesCoroutineScope, SharingStarted.Lazily, replay = 1)
     }
 
@@ -311,6 +313,12 @@ class SharedPreferencesSettingsRepository(
     override fun isThreadedRenderingEnabled(): Flow<Boolean> {
         return getOrCreatePreferenceSharedFlow("enable_threaded_rendering") {
             preferences.getBoolean("enable_threaded_rendering", true)
+        }
+    }
+
+    override fun isFrameInterpolationEnabled(): Flow<Boolean> {
+        return getOrCreatePreferenceSharedFlow("enable_frame_interpolation") {
+            preferences.getBoolean("enable_frame_interpolation", false)
         }
     }
 

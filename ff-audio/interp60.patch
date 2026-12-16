@@ -1,0 +1,598 @@
+diff --git a/src/GPU3D.cpp b/src/GPU3D.cpp
+index 1204741d..4140a216 100644
+--- a/src/GPU3D.cpp
++++ b/src/GPU3D.cpp
+@@ -187,6 +187,7 @@ void GPU3D::ResetRenderingState() noexcept
+ 
+ void GPU3D::Reset() noexcept
+ {
++    InterpClear();
+     CmdFIFO.Clear();
+     CmdPIPE.Clear();
+ 
+@@ -510,10 +511,16 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
+         CurPolygonRAM = &PolygonRAM[CurRAMBank ? 2048 : 0];
+     }
+ 
+-    file->Var32(&RenderNumPolygons);
++    if (file->Saving && InterpListActive)
++    {
++        u32 realCount = InterpRealCount;
++        file->Var32(&realCount);
++    }
++    else
++        file->Var32(&RenderNumPolygons);
+     if (file->Saving)
+     {
+-        for (const Polygon* p : RenderPolygonRAM)
++        for (const Polygon* p : (InterpListActive ? InterpRealList : RenderPolygonRAM))
+         {
+             u32 index = p ? (p - &PolygonRAM[0]) : UINT32_MAX;
+ 
+@@ -529,6 +536,12 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
+ 
+             RenderPolygonRAM[i] = index == UINT32_MAX ? nullptr : &PolygonRAM[index];
+         }
++        // 60 fps: start over from the loaded state.
++        InterpListActive = false;
++        InterpPending = false;
++        InterpShowReal = false;
++        RawCurrent.clear();
++        RawPrevious.clear();
+     }
+ 
+     file->VarArray(CurVertex, sizeof(s16)*3);
+@@ -967,6 +980,19 @@ void GPU3D::SubmitPolygon() noexcept
+     VertexSlotCounter = 1;
+     VertexSlotsFree = 0b11110;
+ 
++    if (InterpolationEnabled && !InReplay)
++    {
++        RawPolygon& raw = RawCurrent.emplace_back();
++        memcpy(raw.Vertices, TempVertexBuffer, sizeof(raw.Vertices));
++        raw.PolygonMode = PolygonMode;
++        raw.PolygonAttr = CurPolygonAttr;
++        raw.TexParam = TexParam;
++        raw.TexPalette = TexPalette;
++        memcpy(raw.Viewport, Viewport, sizeof(raw.Viewport));
++        raw.NumConsecutivePolygons = NumConsecutivePolygons;
++        raw.StripStart = LastStripPolygon == nullptr;
++    }
++
+     // culling
+     // TODO: work out how it works on the real thing
+     // the normalization part is a wild guess
+@@ -2458,6 +2484,8 @@ bool YSort(Polygon* a, Polygon* b)
+ 
+ void GPU3D::VBlank() noexcept
+ {
++    InterpRestoreReal();
++    VBlankCount++;
+     if (GeometryEnabled)
+     {
+         if (RenderingEnabled)
+@@ -2487,6 +2515,17 @@ void GPU3D::VBlank() noexcept
+ 
+                 RenderNumPolygons = NumPolygons;
+                 RenderFrameIdentical = false;
++
++                // 60 fps: only on a steady every-other-frame cadence, and never while the
++                // 3D image is being captured into video memory.
++                InterpPending = false;
++                InterpShowReal = false;
++                if (InterpolationEnabled)
++                {
++                    const bool capturing = (NDS.GPU.GPU2D_A.CaptureCnt & (1u << 31)) != 0;
++                    if (VBlankCount - LastFlushVBlank == 2 && !capturing)
++                        BuildInterpolatedFrame();
++                }
+             }
+             else
+             {
+@@ -2499,6 +2538,13 @@ void GPU3D::VBlank() noexcept
+                     && memcmp(RenderEdgeTable, EdgeTable, 8*2) == 0
+                     && memcmp(RenderFogDensityTable + 1, FogDensityTable, 32) == 0
+                     && memcmp(RenderToonTable, ToonTable, 32*2) == 0;
++
++                // 60 fps: the previous display frame showed the in-between image.
++                if (InterpShowReal)
++                {
++                    RenderFrameIdentical = false;
++                    InterpShowReal = false;
++                }
+             }
+ 
+             RenderDispCnt = DispCnt;
+@@ -2520,6 +2566,13 @@ void GPU3D::VBlank() noexcept
+ 
+         if (FlushRequest)
+         {
++            LastFlushVBlank = VBlankCount;
++            if (InterpolationEnabled)
++                RawPrevious.swap(RawCurrent);
++            else
++                RawPrevious.clear();
++            RawCurrent.clear();
++
+             CurRAMBank = CurRAMBank?0:1;
+             CurVertexRAM = &VertexRAM[CurRAMBank ? 6144 : 0];
+             CurPolygonRAM = &PolygonRAM[CurRAMBank ? 2048 : 0];
+@@ -2535,6 +2588,20 @@ void GPU3D::VBlank() noexcept
+ 
+ void GPU3D::VCount215(GPU& gpu) noexcept
+ {
++    if (InterpPending && InterpolationEnabled && !InterpListActive)
++    {
++        // 60 fps: draw the in-between frame now; the real one follows on the next display
++        // frame. The real list is put back at the next VBlank (a threaded renderer is
++        // still drawing from this one until VCount144).
++        InterpRealList = RenderPolygonRAM;
++        InterpRealCount = RenderNumPolygons;
++        RenderPolygonRAM = InterpRenderPolygonRAM;
++        RenderNumPolygons = InterpNumPolygons;
++        InterpListActive = true;
++        InterpPending = false;
++        InterpShowReal = true;
++        InterpolatedFrames++;
++    }
+     CurrentRenderer->RenderFrame(gpu);
+ }
+ 
+@@ -3005,5 +3072,408 @@ Renderer3D::Renderer3D(bool Accelerated)
+ : Accelerated(Accelerated)
+ { }
+ 
++
++// ---------------------------------------------------------------------------
++// 60 fps mode: in-between 3D frames.
++// Ported from NoSplitNX / ssrecomp (GPU3D.cpp, GPU3D_Wide.cpp), GPL-3.0.
++// A game drawing its 3D at 30 fps flushes every other display frame. On each flush the
++// polygons of the new frame are paired with those of the frame before, and a copy of the
++// frame with every paired vertex moved halfway back is submitted into separate buffers.
++// That in-between frame is drawn first and the real one on the following display frame.
++// ---------------------------------------------------------------------------
++
++namespace
++{
++typedef GPU3D::RawPolygon InterpRaw;
++
++struct InterpPairing
++{
++    std::vector<s32> Partner;
++    std::vector<u8> KeepStrip;
++    u32 Matched = 0;
++};
++
++bool InterpSameKind(const InterpRaw& a, const InterpRaw& b)
++{
++    if (a.PolygonMode != b.PolygonMode || a.TexParam != b.TexParam || a.TexPalette != b.TexPalette) return false;
++    if (a.PolygonAttr == b.PolygonAttr) return true;
++    const int aa = (int)((a.PolygonAttr >> 16) & 31), ab = (int)((b.PolygonAttr >> 16) & 31);
++    if (aa == 0 || ab == 0 || (aa == 31 && ab == 31) || std::abs(aa - ab) > 8) return false;
++    return (a.PolygonAttr & ~0x3F1F0000u) == (b.PolygonAttr & ~0x3F1F0000u);
++}
++
++// Mean movement of a polygon's vertices in clip space relative to depth (1024 = the full
++// screen width). False if any vertex moved more than an eighth of the screen.
++bool InterpMovement(const InterpRaw& a, const InterpRaw& b, int nverts, s64& mx, s64& my)
++{
++    s64 sum[2] = { 0, 0 };
++    for (int i = 0; i < nverts; i++)
++    {
++        s64 wa = a.Vertices[i].Position[3], wb = b.Vertices[i].Position[3];
++        if (wa < 0) wa = -wa;
++        if (wb < 0) wb = -wb;
++        s64 w = (wa > wb ? wa : wb);
++        if (w < 4096) w = 4096;
++        for (int c = 0; c < 2; c++)
++        {
++            s64 d = ((s64)b.Vertices[i].Position[c] - a.Vertices[i].Position[c]) * 512 / w;
++            if (d > 128 || d < -128) return false;
++            sum[c] += d;
++        }
++    }
++    mx = sum[0] / nverts;
++    my = sum[1] / nverts;
++    return true;
+ }
+ 
++// How far a pairing is from what the scene as a whole did.
++s64 InterpUnlike(const InterpRaw& a, const InterpRaw& b, int nverts, s64 rx, s64 ry)
++{
++    s64 total = 0;
++    for (int i = 0; i < nverts; i++)
++    {
++        s64 wa = a.Vertices[i].Position[3], wb = b.Vertices[i].Position[3];
++        if (wa < 0) wa = -wa;
++        if (wb < 0) wb = -wb;
++        s64 w = (wa > wb ? wa : wb);
++        if (w < 4096) w = 4096;
++        s64 dx = ((s64)b.Vertices[i].Position[0] - a.Vertices[i].Position[0]) * 512 / w - rx;
++        s64 dy = ((s64)b.Vertices[i].Position[1] - a.Vertices[i].Position[1]) * 512 / w - ry;
++        total += (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
++    }
++    return total;
++}
++
++void InterpPair(const std::vector<InterpRaw>& rawCur, const std::vector<InterpRaw>& rawPrev, InterpPairing& out)
++{
++    // The movement most pairings agree on: every polygon votes with each candidate it could
++    // be paired with; the true pairings all say the same, the false ones scatter.
++    s64 sceneX = 0, sceneY = 0;
++    if (!rawPrev.empty())
++    {
++        static std::vector<u16> votes;
++        votes.assign(129 * 129, 0);
++        const size_t np = rawPrev.size(), nc = rawCur.size();
++        const size_t step = nc > 600 ? nc / 600 : 1;
++        int best = 0;
++        for (size_t i = 0; i < nc; i += step)
++        {
++            const InterpRaw& cur = rawCur[i];
++            const int nverts = (cur.PolygonMode & 0x1) ? 4 : 3;
++            for (int pass = 0; pass < 2; pass++)
++            {
++                const s64 centre = pass == 0 ? (s64)i : (s64)i + (s64)np - (s64)nc;
++                if (pass == 1 && np == nc) break;
++                const s64 lo = std::max<s64>(0, centre - 48), hi = std::min<s64>((s64)np, centre + 48);
++                for (s64 k = lo; k < hi; k++)
++                {
++                    s64 mx, my;
++                    if (!InterpSameKind(rawPrev[k], cur) || !InterpMovement(rawPrev[k], cur, nverts, mx, my)) continue;
++                    const int bx = (int)(mx + 128) / 2, by = (int)(my + 128) / 2;
++                    const int n = ++votes[by * 129 + bx];
++                    if (n > best)
++                    {
++                        best = n;
++                        sceneX = bx * 2 - 128;
++                        sceneY = by * 2 - 128;
++                    }
++                }
++            }
++        }
++    }
++
++    bool haveClip = false;
++    s64 clipMove[4] = { 0, 0, 0, 0 };
++    if (!rawPrev.empty())
++    {
++        static std::vector<s64> moves[4];
++        for (std::vector<s64>& m : moves) m.clear();
++        const size_t np = rawPrev.size(), nc = rawCur.size();
++        const size_t step = nc > 150 ? nc / 150 : 1;
++        for (size_t i = 0; i < nc && moves[0].size() < 4096; i += step)
++        {
++            const InterpRaw& cur = rawCur[i];
++            const int nverts = (cur.PolygonMode & 0x1) ? 4 : 3;
++            for (int pass = 0; pass < 2; pass++)
++            {
++                const s64 centre = pass == 0 ? (s64)i : (s64)i + (s64)np - (s64)nc;
++                if (pass == 1 && np == nc) break;
++                const s64 lo = std::max<s64>(0, centre - 48), hi = std::min<s64>((s64)np, centre + 48);
++                for (s64 k = lo; k < hi; k++)
++                {
++                    s64 mx, my;
++                    if (!InterpSameKind(rawPrev[k], cur) || !InterpMovement(rawPrev[k], cur, nverts, mx, my)) continue;
++                    if (mx - sceneX > 2 || sceneX - mx > 2 || my - sceneY > 2 || sceneY - my > 2) continue;
++                    for (int c = 0; c < 4; c++)
++                    {
++                        s64 sum = 0;
++                        for (int v = 0; v < nverts; v++)
++                            sum += (s64)cur.Vertices[v].Position[c] - rawPrev[k].Vertices[v].Position[c];
++                        moves[c].push_back(sum / nverts);
++                    }
++                }
++            }
++        }
++        if (moves[0].size() >= 16)
++        {
++            haveClip = true;
++            for (int c = 0; c < 4; c++)
++            {
++                const auto mid = moves[c].begin() + (std::ptrdiff_t)(moves[c].size() / 2);
++                std::nth_element(moves[c].begin(), mid, moves[c].end());
++                clipMove[c] = *mid;
++            }
++        }
++    }
++    auto movedWithScene = [&haveClip, &clipMove](const InterpRaw& a, const InterpRaw& b, int nverts) -> bool {
++        if (!haveClip) return false;
++        for (int i = 0; i < nverts; i++)
++        {
++            s64 wa = a.Vertices[i].Position[3], wb = b.Vertices[i].Position[3];
++            if (wa < 0) wa = -wa;
++            if (wb < 0) wb = -wb;
++            const s64 room = 64 + (wa > wb ? wa : wb) / 256;
++            for (int c = 0; c < 4; c++)
++            {
++                const s64 d = (s64)b.Vertices[i].Position[c] - a.Vertices[i].Position[c] - clipMove[c];
++                if (d > room || d < -room) return false;
++            }
++        }
++        return true;
++    };
++
++    out.Partner.assign(rawCur.size(), -1);
++    out.KeepStrip.assign(rawCur.size(), 1);
++    out.Matched = 0;
++    size_t ia = 0;
++    s64 lastPair = -1;
++    for (size_t ci = 0; ci < rawCur.size(); ci++)
++    {
++        const InterpRaw& cur = rawCur[ci];
++        const int nverts = (cur.PolygonMode & 0x1) ? 4 : 3;
++
++        s64 bestMove = -1;
++        size_t bestIndex = 0;
++        const s64 speed = (sceneX < 0 ? -sceneX : sceneX) + (sceneY < 0 ? -sceneY : sceneY);
++        const s64 limit = nverts * (12 + speed / 2);
++        // First the polygon that follows the last partner: within an object the two lists
++        // run in step.
++        if (ia < rawPrev.size() && InterpSameKind(rawPrev[ia], cur))
++        {
++            s64 mx, my;
++            if (movedWithScene(rawPrev[ia], cur, nverts) ||
++                (InterpMovement(rawPrev[ia], cur, nverts, mx, my) &&
++                 InterpUnlike(rawPrev[ia], cur, nverts, sceneX, sceneY) <= nverts * 40))
++            {
++                bestMove = 0;
++                bestIndex = ia;
++            }
++        }
++        for (size_t k = ia; bestMove < 0 && k < rawPrev.size() && k < ia + 512; k++)
++        {
++            if (!InterpSameKind(rawPrev[k], cur)) continue;
++            if (movedWithScene(rawPrev[k], cur, nverts))
++            {
++                bestMove = 0;
++                bestIndex = k;
++                break;
++            }
++            s64 mx, my;
++            if (!InterpMovement(rawPrev[k], cur, nverts, mx, my)) continue;
++            s64 m = InterpUnlike(rawPrev[k], cur, nverts, sceneX, sceneY);
++            if (m > limit) continue;
++            if (bestMove < 0 || m < bestMove)
++            {
++                bestMove = m;
++                bestIndex = k;
++                if (m <= nverts * 6) break;
++            }
++        }
++        if (bestMove < 0 && haveClip)
++            for (size_t k = 0; k < rawPrev.size(); k++)
++                if ((k < ia || k >= ia + 512) && InterpSameKind(rawPrev[k], cur) && movedWithScene(rawPrev[k], cur, nverts))
++                {
++                    bestMove = 0;
++                    bestIndex = k;
++                    break;
++                }
++        if (bestMove >= 0) ia = bestIndex + 1;
++        const s64 pairIndex = bestMove >= 0 ? (s64)bestIndex : -1;
++        const bool keepStrip = (pairIndex < 0 && lastPair < 0) || (pairIndex >= 0 && lastPair >= 0 && pairIndex == lastPair + 1);
++        lastPair = pairIndex;
++        out.Partner[ci] = (s32)pairIndex;
++        out.KeepStrip[ci] = keepStrip ? 1 : 0;
++        if (pairIndex >= 0) out.Matched++;
++    }
++}
++}
++
++void GPU3D::SetInterpolationEnabled(bool enabled) noexcept
++{
++    if (enabled == InterpolationEnabled) return;
++    InterpolationEnabled = enabled;
++    if (!enabled)
++    {
++        // The in-between list, if shown, is put back at the next VBlank.
++        InterpPending = false;
++        RawCurrent.clear();
++        RawPrevious.clear();
++    }
++}
++
++void GPU3D::InterpRestoreReal() noexcept
++{
++    if (!InterpListActive) return;
++    RenderPolygonRAM = InterpRealList;
++    RenderNumPolygons = InterpRealCount;
++    InterpListActive = false;
++}
++
++void GPU3D::InterpClear() noexcept
++{
++    InterpRestoreReal();
++    InterpPending = false;
++    InterpShowReal = false;
++    RawCurrent.clear();
++    RawPrevious.clear();
++    VBlankCount = 0;
++    LastFlushVBlank = 0;
++}
++
++void GPU3D::BuildInterpolatedFrame() noexcept
++{
++    InterpPending = false;
++    if (!InterpolationEnabled || RawCurrent.empty() || RawPrevious.empty()) return;
++
++    if (InterpVertexRAM.empty())
++    {
++        InterpVertexRAM.resize(6144);
++        InterpPolygonRAM.resize(2048);
++    }
++
++    static InterpPairing pairing;
++    InterpPair(RawCurrent, RawPrevious, pairing);
++    if (pairing.Matched * 2 < RawCurrent.size()) return; // too different: a cut, not motion
++
++    // Everything SubmitPolygon touches is saved and put back afterwards.
++    Vertex savedTemp[4];
++    memcpy(savedTemp, TempVertexBuffer, sizeof(savedTemp));
++    u32 savedViewport[6];
++    memcpy(savedViewport, Viewport, sizeof(savedViewport));
++    const u32 savedPolygonMode = PolygonMode, savedAttr = CurPolygonAttr, savedTexParam = TexParam,
++        savedTexPalette = TexPalette, savedConsecutive = NumConsecutivePolygons, savedDispCnt = DispCnt,
++        savedNumVertices = NumVertices, savedNumPolygons = NumPolygons, savedNumOpaque = NumOpaquePolygons,
++        savedSlotsFree = VertexSlotsFree;
++    const s32 savedPipeline = PolygonPipeline, savedSlotCounter = VertexSlotCounter;
++    Polygon* const savedLastStrip = LastStripPolygon;
++    Vertex* const savedVertexRAM = CurVertexRAM;
++    Polygon* const savedPolygonRAM = CurPolygonRAM;
++
++    CurVertexRAM = InterpVertexRAM.data();
++    CurPolygonRAM = InterpPolygonRAM.data();
++    NumVertices = NumPolygons = NumOpaquePolygons = 0;
++    LastStripPolygon = nullptr;
++    InReplay = true;
++
++    for (size_t ci = 0; ci < RawCurrent.size(); ci++)
++    {
++        const RawPolygon& cur = RawCurrent[ci];
++        const int nverts = (cur.PolygonMode & 0x1) ? 4 : 3;
++        memcpy(TempVertexBuffer, cur.Vertices, sizeof(cur.Vertices));
++
++        const bool keepStrip = pairing.KeepStrip[ci] != 0;
++        const s32 partner = pairing.Partner[ci];
++        u32 polyAttr = cur.PolygonAttr;
++        if (partner >= 0 && (size_t)partner < RawPrevious.size())
++        {
++            const RawPolygon* prev = &RawPrevious[partner];
++            // Texture coordinates that all moved alike by at least the polygon's own size in
++            // the texture are a step to another picture of an animation: keep the new value.
++            const u32 tp = cur.TexParam;
++            const s32 texSize[2] = { (8 << ((tp >> 20) & 7)) * 16, (8 << ((tp >> 23) & 7)) * 16 };
++            bool texStep[2] = { false, false };
++            for (int c = 0; c < 2; c++)
++            {
++                const int d0 = cur.Vertices[0].TexCoords[c] - prev->Vertices[0].TexCoords[c];
++                int lo = cur.Vertices[0].TexCoords[c], hi = lo;
++                bool alike = d0 != 0;
++                for (int i = 1; i < nverts; i++)
++                {
++                    const int t = cur.Vertices[i].TexCoords[c];
++                    lo = std::min(lo, t);
++                    hi = std::max(hi, t);
++                    if (t - prev->Vertices[i].TexCoords[c] != d0) alike = false;
++                }
++                const bool repeats = (tp & (1 << (16 + c))) && hi - lo > texSize[c] + 16;
++                texStep[c] = alike && hi > lo && std::abs(d0) >= hi - lo && !repeats;
++            }
++            for (int i = 0; i < nverts; i++)
++            {
++                Vertex& v = TempVertexBuffer[i];
++                const Vertex& p = prev->Vertices[i];
++                for (int c = 0; c < 4; c++) v.Position[c] = (s32)(((s64)v.Position[c] + p.Position[c]) / 2);
++                for (int c = 0; c < 3; c++) v.Color[c] = (v.Color[c] + p.Color[c]) / 2;
++                for (int c = 0; c < 2; c++)
++                {
++                    int d = v.TexCoords[c] - p.TexCoords[c];
++                    if (!texStep[c] && d > -512 && d < 512) v.TexCoords[c] = (s16)((v.TexCoords[c] + p.TexCoords[c]) / 2);
++                }
++            }
++            const u32 pa = prev->PolygonAttr;
++            if (pa != polyAttr && (pa & ~0x001F0000u) == (polyAttr & ~0x001F0000u))
++            {
++                const u32 a0 = (pa >> 16) & 31, a1 = (polyAttr >> 16) & 31;
++                polyAttr = (polyAttr & ~0x001F0000u) | (((a0 + a1) / 2) << 16);
++            }
++        }
++
++        PolygonMode = cur.PolygonMode;
++        CurPolygonAttr = polyAttr;
++        TexParam = cur.TexParam;
++        TexPalette = cur.TexPalette;
++        memcpy(Viewport, cur.Viewport, sizeof(Viewport));
++        NumConsecutivePolygons = cur.NumConsecutivePolygons;
++        if (cur.StripStart || !keepStrip) LastStripPolygon = nullptr;
++        SubmitPolygon();
++    }
++
++    InterpNumPolygons = NumPolygons;
++    if (NumPolygons)
++    {
++        u32 io = 0, it = NumOpaquePolygons;
++        for (u32 i = 0; i < NumPolygons; i++)
++        {
++            Polygon* poly = &CurPolygonRAM[i];
++            if (poly->Translucent)
++                InterpRenderPolygonRAM[it++] = poly;
++            else
++                InterpRenderPolygonRAM[io++] = poly;
++        }
++        std::stable_sort(InterpRenderPolygonRAM.begin(),
++            InterpRenderPolygonRAM.begin() + ((FlushAttributes & 0x1) ? NumOpaquePolygons : NumPolygons),
++            YSort);
++    }
++
++    InReplay = false;
++    memcpy(TempVertexBuffer, savedTemp, sizeof(savedTemp));
++    memcpy(Viewport, savedViewport, sizeof(savedViewport));
++    PolygonMode = savedPolygonMode;
++    CurPolygonAttr = savedAttr;
++    TexParam = savedTexParam;
++    TexPalette = savedTexPalette;
++    NumConsecutivePolygons = savedConsecutive;
++    DispCnt = savedDispCnt;
++    NumVertices = savedNumVertices;
++    NumPolygons = savedNumPolygons;
++    NumOpaquePolygons = savedNumOpaque;
++    VertexSlotsFree = savedSlotsFree;
++    PolygonPipeline = savedPipeline;
++    VertexSlotCounter = savedSlotCounter;
++    LastStripPolygon = savedLastStrip;
++    CurVertexRAM = savedVertexRAM;
++    CurPolygonRAM = savedPolygonRAM;
++
++    InterpPending = InterpNumPolygons != 0;
++}
++
++}
+diff --git a/src/GPU3D.h b/src/GPU3D.h
+index 8cc2c884..22e55c24 100644
+--- a/src/GPU3D.h
++++ b/src/GPU3D.h
+@@ -21,6 +21,7 @@
+ 
+ #include <array>
+ #include <memory>
++#include <vector>
+ 
+ #include "Savestate.h"
+ #include "FIFO.h"
+@@ -327,6 +328,36 @@ public:
+     u32 FlushRequest = 0;
+     u32 FlushAttributes = 0;
+     u32 ScrolledLine[256]; // not part of the hardware state, don't serialize
++
++    // 60 fps mode: an in-between 3D frame for games that draw at 30 fps.
++    // Ported from NoSplitNX / ssrecomp (GPL-3.0). Not part of the hardware state.
++    struct RawPolygon
++    {
++        Vertex Vertices[4];
++        u32 PolygonMode, PolygonAttr, TexParam, TexPalette;
++        u32 Viewport[6];
++        u32 NumConsecutivePolygons;
++        bool StripStart;
++    };
++    bool InterpolationEnabled = false;
++    bool InReplay = false;
++    std::vector<RawPolygon> RawCurrent;   // frame being submitted
++    std::vector<RawPolygon> RawPrevious;  // last frame that was flushed
++    u64 VBlankCount = 0, LastFlushVBlank = 0;
++    bool InterpPending = false;    // an in-between frame is ready to be drawn
++    bool InterpShowReal = false;   // the real frame must be drawn on the next display frame
++    bool InterpListActive = false; // RenderPolygonRAM currently holds the in-between list
++    std::vector<Vertex> InterpVertexRAM;
++    std::vector<Polygon> InterpPolygonRAM;
++    std::array<Polygon*,2048> InterpRenderPolygonRAM {};
++    u32 InterpNumPolygons = 0;
++    std::array<Polygon*,2048> InterpRealList {};
++    u32 InterpRealCount = 0;
++    u32 InterpolatedFrames = 0;
++    void SetInterpolationEnabled(bool enabled) noexcept;
++    void BuildInterpolatedFrame() noexcept;
++    void InterpRestoreReal() noexcept;
++    void InterpClear() noexcept;
+ };
+ 
+ class Renderer3D

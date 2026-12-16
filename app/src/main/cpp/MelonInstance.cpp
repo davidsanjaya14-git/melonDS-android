@@ -19,6 +19,8 @@
 #include "Platform.h"
 #include "SDCardArgsBuilder.h"
 
+extern bool isFastForwardEnabled;
+
 using namespace std;
 using namespace melonDS;
 using namespace melonDS::Platform;
@@ -356,6 +358,7 @@ u32 MelonInstance::runFrame()
         nds->GPU.GetRenderer3D().SetOutputTexture(backBuffer, renderFrame->frameTexture);
     }
 
+    nds->GPU.GPU3D.SetInterpolationEnabled(currentConfiguration->frameInterpolation && !isFastForwardEnabled);
     u32 nLines = nds->RunFrame();
     retroAchievementsManager->FrameUpdate();
 

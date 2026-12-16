@@ -95,6 +95,11 @@ MelonDSAndroid::EmulatorConfiguration MelonDSAndroidConfiguration::buildEmulator
     finalEmulatorConfiguration.dsiSdCardSettings = MelonDSAndroid::SdCardSettings { .enabled = false };
     finalEmulatorConfiguration.dldiSdCardSettings = MelonDSAndroid::SdCardSettings { .enabled = false };
     finalEmulatorConfiguration.renderer = videoRenderer;
+    {
+        jclass rendererConfigurationClass = env->GetObjectClass(rendererConfigurationObject);
+        jfieldID frameInterpolationField = env->GetFieldID(rendererConfigurationClass, "frameInterpolation", "Z");
+        finalEmulatorConfiguration.frameInterpolation = frameInterpolationField && env->GetBooleanField(rendererConfigurationObject, frameInterpolationField);
+    }
     return finalEmulatorConfiguration;
 }
 

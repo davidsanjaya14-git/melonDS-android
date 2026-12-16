@@ -8,6 +8,7 @@ data class RendererConfiguration(
     val threadedRendering: Boolean,
     val renderStrategy: RenderStrategy,
     private val internalResolutionScaling: Int,
+    val frameInterpolation: Boolean = false,
 ) {
 
     val resolutionScaling get() = when (renderer) {

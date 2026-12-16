@@ -21,6 +21,76 @@
 
 extern bool isFastForwardEnabled;
 
+namespace
+{
+// 60 fps mode: decide from the rate the game actually runs at. While the in-between frames make
+// the emulation fall behind full speed they are switched off, and tried again once normal speed
+// has held for a while (longer between retries in a scene that stays expensive).
+// Ported from NoSplitNX (frontend/switch_interpolation.h), GPL-3.0.
+class AdaptiveInterpolation
+{
+public:
+    bool Update(double nowMs, bool requested)
+    {
+        if (!requested)
+        {
+            *this = {};
+            return false;
+        }
+        if (frames && nowMs - lastFrame > 250.0)
+        {
+            // paused or resumed: start measuring again
+            frames = 0;
+            lateFrames = 0;
+            healthyWindows = 0;
+        }
+        if (!frames)
+            windowStart = nowMs;
+        else if (nowMs - lastFrame > 18.2)
+            lateFrames++;
+        lastFrame = nowMs;
+        if (frames++ != WindowFrames) return enabled;
+
+        const double frameMs = (nowMs - windowStart) / WindowFrames;
+        const bool overloaded = frameMs > 18.2 && lateFrames >= 8;
+        windowStart = nowMs;
+        frames = 1;
+        lateFrames = 0;
+        if (enabled && overloaded)
+        {
+            enabled = false;
+            healthyWindows = 0;
+        }
+        else if (!enabled)
+        {
+            healthyWindows = frameMs <= 17.3 ? healthyWindows + 1 : 0;
+            if (healthyWindows >= retryWindows)
+            {
+                enabled = true;
+                healthyWindows = 0;
+                if (retryWindows < 16) retryWindows *= 2;
+            }
+        }
+        else if (frameMs > 17.3)
+            healthyWindows = 0;
+        else if (++healthyWindows >= 16)
+        {
+            healthyWindows = 16;
+            retryWindows = 4;
+        }
+        return enabled;
+    }
+
+private:
+    static constexpr int WindowFrames = 30;
+    double windowStart = 0, lastFrame = 0;
+    int frames = 0, lateFrames = 0, healthyWindows = 0, retryWindows = 4;
+    bool enabled = true;
+};
+
+AdaptiveInterpolation adaptiveInterpolation;
+}
+
 using namespace std;
 using namespace melonDS;
 using namespace melonDS::Platform;
@@ -358,7 +428,11 @@ u32 MelonInstance::runFrame()
         nds->GPU.GetRenderer3D().SetOutputTexture(backBuffer, renderFrame->frameTexture);
     }
 
-    nds->GPU.GPU3D.SetInterpolationEnabled(currentConfiguration->frameInterpolation && !isFastForwardEnabled);
+    {
+        const double nowMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const bool requested = currentConfiguration->frameInterpolation && !isFastForwardEnabled;
+        nds->GPU.GPU3D.SetInterpolationEnabled(adaptiveInterpolation.Update(nowMs, requested));
+    }
     u32 nLines = nds->RunFrame();
     retroAchievementsManager->FrameUpdate();
 

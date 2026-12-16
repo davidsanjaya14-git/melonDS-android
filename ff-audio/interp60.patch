@@ -1,5 +1,5 @@
 diff --git a/src/GPU3D.cpp b/src/GPU3D.cpp
-index 1204741d..4140a216 100644
+index 1204741d..d883c640 100644
 --- a/src/GPU3D.cpp
 +++ b/src/GPU3D.cpp
 @@ -187,6 +187,7 @@ void GPU3D::ResetRenderingState() noexcept
@@ -138,7 +138,7 @@ index 1204741d..4140a216 100644
      CurrentRenderer->RenderFrame(gpu);
  }
  
-@@ -3005,5 +3072,408 @@ Renderer3D::Renderer3D(bool Accelerated)
+@@ -3005,5 +3072,434 @@ Renderer3D::Renderer3D(bool Accelerated)
  : Accelerated(Accelerated)
  { }
  
@@ -194,8 +194,8 @@ index 1204741d..4140a216 100644
 +    mx = sum[0] / nverts;
 +    my = sum[1] / nverts;
 +    return true;
- }
- 
++}
++
 +// How far a pairing is from what the scene as a whole did.
 +s64 InterpUnlike(const InterpRaw& a, const InterpRaw& b, int nverts, s64 rx, s64 ry)
 +{
@@ -312,6 +312,22 @@ index 1204741d..4140a216 100644
 +        return true;
 +    };
 +
++    // The previous frame's polygons grouped by kind (mode, texture, palette) and in order,
++    // so the searches below only visit candidates that can pair at all.
++    struct KindEntry { u32 Mode, Tex, Pal, Index; };
++    static std::vector<KindEntry> kinds;
++    kinds.clear();
++    kinds.reserve(rawPrev.size());
++    for (size_t k = 0; k < rawPrev.size(); k++)
++        kinds.push_back({ rawPrev[k].PolygonMode, rawPrev[k].TexParam, rawPrev[k].TexPalette, (u32)k });
++    auto kindLess = [](const KindEntry& a, const KindEntry& b) {
++        if (a.Mode != b.Mode) return a.Mode < b.Mode;
++        if (a.Tex != b.Tex) return a.Tex < b.Tex;
++        if (a.Pal != b.Pal) return a.Pal < b.Pal;
++        return a.Index < b.Index;
++    };
++    std::sort(kinds.begin(), kinds.end(), kindLess);
++
 +    out.Partner.assign(rawCur.size(), -1);
 +    out.KeepStrip.assign(rawCur.size(), 1);
 +    out.Matched = 0;
@@ -339,8 +355,15 @@ index 1204741d..4140a216 100644
 +                bestIndex = ia;
 +            }
 +        }
-+        for (size_t k = ia; bestMove < 0 && k < rawPrev.size() && k < ia + 512; k++)
++        const KindEntry lowKey { cur.PolygonMode, cur.TexParam, cur.TexPalette, 0 };
++        const KindEntry highKey { cur.PolygonMode, cur.TexParam, cur.TexPalette, 0xFFFFFFFFu };
++        const auto kindBegin = std::lower_bound(kinds.begin(), kinds.end(), lowKey, kindLess);
++        const auto kindEnd = std::upper_bound(kindBegin, kinds.end(), highKey, kindLess);
++        const KindEntry fromKey { cur.PolygonMode, cur.TexParam, cur.TexPalette, (u32)ia };
++        for (auto it = std::lower_bound(kindBegin, kindEnd, fromKey, kindLess);
++             bestMove < 0 && it != kindEnd && it->Index < ia + 512; ++it)
 +        {
++            const size_t k = it->Index;
 +            if (!InterpSameKind(rawPrev[k], cur)) continue;
 +            if (movedWithScene(rawPrev[k], cur, nverts))
 +            {
@@ -360,13 +383,16 @@ index 1204741d..4140a216 100644
 +            }
 +        }
 +        if (bestMove < 0 && haveClip)
-+            for (size_t k = 0; k < rawPrev.size(); k++)
++            for (auto it = kindBegin; it != kindEnd; ++it)
++            {
++                const size_t k = it->Index;
 +                if ((k < ia || k >= ia + 512) && InterpSameKind(rawPrev[k], cur) && movedWithScene(rawPrev[k], cur, nverts))
 +                {
 +                    bestMove = 0;
 +                    bestIndex = k;
 +                    break;
 +                }
++            }
 +        if (bestMove >= 0) ia = bestIndex + 1;
 +        const s64 pairIndex = bestMove >= 0 ? (s64)bestIndex : -1;
 +        const bool keepStrip = (pairIndex < 0 && lastPair < 0) || (pairIndex >= 0 && lastPair >= 0 && pairIndex == lastPair + 1);
@@ -544,8 +570,8 @@ index 1204741d..4140a216 100644
 +    CurPolygonRAM = savedPolygonRAM;
 +
 +    InterpPending = InterpNumPolygons != 0;
-+}
-+
+ }
+ 
 +}
 diff --git a/src/GPU3D.h b/src/GPU3D.h
 index 8cc2c884..22e55c24 100644

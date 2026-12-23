@@ -448,6 +448,7 @@ class EmulatorActivity : AppCompatActivity() {
                     if (it != null) {
                         frameRenderCoordinator.setRenderStrategy(it.renderStrategy)
                     }
+                    requestHighRefreshRate(it?.highRefreshRate == true)
                     mainScreenRenderer.updateRendererConfiguration(it)
                     presentation?.updateRendererConfiguration(it)
                 }
@@ -751,6 +752,33 @@ class EmulatorActivity : AppCompatActivity() {
 
     private fun setupSustainedPerformanceMode() {
         window.setSustainedPerformanceMode(viewModel.isSustainedPerformanceModeEnabled())
+    }
+
+    /**
+     * Asks for the display's 120 Hz mode at its current resolution (120 FPS mode), or gives the choice back to the system.
+     */
+    private fun requestHighRefreshRate(enabled: Boolean) {
+        val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay
+        }
+        val currentMode = currentDisplay?.mode
+        val modeId = if (enabled && currentDisplay != null && currentMode != null) {
+            currentDisplay.supportedModes
+                .filter { it.physicalWidth == currentMode.physicalWidth && it.physicalHeight == currentMode.physicalHeight && it.refreshRate >= 119f }
+                .minByOrNull { it.refreshRate }
+                ?.modeId ?: 0
+        } else {
+            0
+        }
+
+        if (window.attributes.preferredDisplayModeId != modeId) {
+            window.attributes = window.attributes.apply {
+                preferredDisplayModeId = modeId
+            }
+        }
     }
 
     private fun setupFpsCounter() {

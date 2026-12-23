@@ -9,6 +9,7 @@ data class RendererConfiguration(
     val renderStrategy: RenderStrategy,
     private val internalResolutionScaling: Int,
     val frameInterpolation: Boolean = false,
+    val frameInterpolation120: Boolean = false,
 ) {
 
     val resolutionScaling get() = when (renderer) {

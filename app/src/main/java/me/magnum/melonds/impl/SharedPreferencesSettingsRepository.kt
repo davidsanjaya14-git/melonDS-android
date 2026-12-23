@@ -106,6 +106,8 @@ class SharedPreferencesSettingsRepository(
             RendererConfiguration(renderer, filtering, threadedRenderingEnabled, renderStrategy, resolutionScaling)
         }.combine(isFrameInterpolationEnabled()) { configuration, frameInterpolation ->
             configuration.copy(frameInterpolation = frameInterpolation)
+        }.combine(isFrameInterpolation120Enabled()) { configuration, frameInterpolation120 ->
+            configuration.copy(frameInterpolation120 = frameInterpolation120)
         }.conflate().shareIn(preferencesCoroutineScope, SharingStarted.Lazily, replay = 1)
     }
 
@@ -320,6 +322,12 @@ class SharedPreferencesSettingsRepository(
     override fun isFrameInterpolationEnabled(): Flow<Boolean> {
         return getOrCreatePreferenceSharedFlow("enable_frame_interpolation") {
             preferences.getBoolean("enable_frame_interpolation", false)
+        }
+    }
+
+    override fun isFrameInterpolation120Enabled(): Flow<Boolean> {
+        return getOrCreatePreferenceSharedFlow("enable_frame_interpolation_120") {
+            preferences.getBoolean("enable_frame_interpolation_120", false)
         }
     }
 

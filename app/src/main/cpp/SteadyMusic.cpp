@@ -222,16 +222,20 @@ void SoundCommandWatcher::detect()
     }
 }
 
-bool SoundCommandWatcher::songSounding() const
+bool SoundCommandWatcher::songSounding(bool& paused) const
 {
+    paused = false;
     if (!idsAt(players)) return true; // (players not found: nothing to wait on)
+    bool sounding = false;
     for (int p = 0; p < 16; p++)
     {
         if (!(musicOn >> p & 1)) continue;
         const u8* pl = players + p * 0x24;
-        if ((pl[0] & 1) && !(pl[0] & 4) && playerTracks(players, p) >= 4) return true;
+        if (!(pl[0] & 1) || playerTracks(players, p) < 4) continue;
+        if (pl[0] & 4) paused = true;
+        else sounding = true;
     }
-    return false;
+    return sounding;
 }
 
 void SoundCommandWatcher::setMuted(bool on)
@@ -250,8 +254,8 @@ void SoundCommandWatcher::setMuted(bool on)
                 gameVolume[p] = v == -32768 ? 0 : v;
             }
         muted = true;
+        muteStep = 0;
         mutedAt = players;
-        applyMute();
         return;
     }
     muted = false;
@@ -266,16 +270,33 @@ void SoundCommandWatcher::setMuted(bool on)
     mutedAt = nullptr;
 }
 
+// (Once a frame of the game's.)
 void SoundCommandWatcher::applyMute()
 {
     if (!muted || !players || !idsAt(players)) return;
     mutedAt = players;
-    const s16 silent = -32768;
+    if (muteStep < MuteSteps) muteStep++;
     for (int p = 0; p < 16; p++)
         if (musicOn >> p & 1)
         {
-            memcpy(players + p * 0x24 + 6, &silent, 2);
+            // (Volumes are in tenths of a decibel.)
+            const s16 quieter = muteStep >= MuteSteps ? (s16) -32768
+                : (s16) std::max(-32768, gameVolume[p] - 20 * muteStep * muteStep);
+            memcpy(players + p * 0x24 + 6, &quieter, 2);
             mutedPlayers |= 1u << p;
+        }
+}
+
+void SoundCommandWatcher::lendVolumes(bool give)
+{
+    if (!muted || !idsAt(mutedAt)) return;
+    for (int p = 0; p < 16; p++)
+        if (mutedPlayers >> p & 1)
+        {
+            s16 v;
+            if (give) memcpy(&lent[p], mutedAt + p * 0x24 + 6, 2);
+            v = give ? gameVolume[p] : lent[p];
+            memcpy(mutedAt + p * 0x24 + 6, &v, 2);
         }
 }
 
@@ -321,6 +342,13 @@ int StereoRing::read(s16* data, int frames)
     return n;
 }
 
+void StereoRing::dropTo(u64 pos)
+{
+    const u64 r = readPos.load(std::memory_order_relaxed);
+    const u64 w = writePos.load(std::memory_order_acquire);
+    if (pos > r) readPos.store(std::min(pos, w), std::memory_order_release);
+}
+
 void StereoRing::drop(int frames)
 {
     const u64 r = readPos.load(std::memory_order_relaxed);
@@ -332,11 +360,6 @@ void StereoRing::drop(int frames)
 // ---------------------------------------------------------------------------------------------
 // SteadyMusic
 // ---------------------------------------------------------------------------------------------
-
-static double nowMs()
-{
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
 
 SteadyMusic::SteadyMusic() : frameBuffer(4096 * 2), ring(16384) {}
 
@@ -369,16 +392,20 @@ void SteadyMusic::reset()
 {
     end();
     gaveUp = false;
-    wait = 0;
+    sinceEvent = SettleFramesOverSong;
     watcher.resumed();
     event = watcher.musicEvent;
 }
 
-void SteadyMusic::update(bool wanted, int audioInterpolation)
+void SteadyMusic::update(bool enabled, bool fast, int audioInterpolation)
 {
     if (!live || live->ConsoleType != 0)
         return;
 
+    if (enabled && !copy)
+        prepare();
+
+    const bool wanted = enabled && (fast || playing);
     if (wanted)
         watcher.detect();
 
@@ -388,42 +415,42 @@ void SteadyMusic::update(bool wanted, int audioInterpolation)
         {
             event = watcher.musicEvent;
             notSoundingFrames = 0;
-            // A new song is followed once the music has held still for a second of the game's
-            // time: a jingle (an item, a trainer's eyes meeting yours) is over by then and is
-            // heard from the game itself, sped up, as the effects are.
-            wait = SettleFrames;
+            sinceEvent = 0;
             end();
             gaveUp = false;
         }
-        if (!playing && !gaveUp)
+        else if (sinceEvent < SettleFramesOverSong)
+            sinceEvent++;
+
+        bool paused = false;
+        if (fast && !playing && !gaveUp && sinceEvent >= SettleFrames)
         {
-            if (wait > 0)
-                wait--;
-            else if (!watcher.songSounding())
+            if (!watcher.songSounding(paused))
             {
                 // Not yet: the song has been prepared but not started, or is paused. Taken
                 // only once it plays in the game, else the copy waits for a start it never hears.
                 if (++notSoundingFrames >= NotSoundingGiveUpFrames)
                     gaveUp = true;
             }
+            else if (paused && sinceEvent < SettleFramesOverSong)
+                ; // a jingle: left to the game
             else if (!begin())
                 gaveUp = true;
             else
                 quietChannels(watcher.sampleChannels);
         }
     }
-    else if (playing || gaveUp || wait)
+    else
     {
-        end();
+        if (playing) end();
         gaveUp = false;
-        wait = 0;
+        sinceEvent = SettleFramesOverSong;
         event = watcher.musicEvent;
     }
 
     if (!playing)
     {
         watcher.setMuted(false);
-        due = lastMs = 0;
         active.store(false, std::memory_order_release);
         return;
     }
@@ -443,14 +470,10 @@ void SteadyMusic::update(bool wanted, int audioInterpolation)
     watcher.setMuted(true);
     watcher.applyMute();
 
-    // The copy runs at the wall clock's pace, however fast the game goes.
-    const double now = nowMs();
-    const double frameMs = 1000.0 / 59.8260982880808;
-    due += lastMs > 0 ? (now - lastMs) / frameMs : 1.0;
-    lastMs = now;
-    const int run = std::min((int) due, 4);
-    due = std::min(due - run, 1.0);
-    for (int k = 0; k < run; k++)
+    // The copy runs as its sound is played, however fast the game goes: whenever less than the
+    // reserve is left. After a stutter it catches up over the next few frames, and nothing of the
+    // song is lost.
+    for (int k = 0; k < MaxCatchUp && ring.size() < ReserveFrames; k++)
     {
         const int got = frame(frameBuffer.data(), (int) frameBuffer.size() / 2);
         if (got > 0) ring.write(frameBuffer.data(), got);
@@ -470,9 +493,9 @@ void SteadyMusic::update(bool wanted, int audioInterpolation)
     active.store(playing, std::memory_order_release);
 }
 
-bool SteadyMusic::begin()
+// The second console, made ahead of time: making it takes long enough to be a stutter.
+void SteadyMusic::prepare()
 {
-    playing = false;
     if (!copy)
     {
         NDSArgs args;
@@ -487,6 +510,12 @@ bool SteadyMusic::begin()
     }
     if (state.empty())
         state.resize(24u << 20);
+}
+
+bool SteadyMusic::begin()
+{
+    playing = false;
+    prepare();
 
     u32 length = 0;
     for (int tries = 0; !length; tries++)
@@ -529,7 +558,7 @@ bool SteadyMusic::begin()
     while (n.SPU.GetOutputSize() > 0 && n.SPU.ReadOutput(frameBuffer.data(), 1024) > 0) {}
     for (u32& c : cnt) c = 0;
     silentFrames = 0;
-    due = lastMs = 0;
+    start.store(ring.written(), std::memory_order_release);
     playing = true;
     return true;
 }

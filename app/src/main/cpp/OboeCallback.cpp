@@ -24,6 +24,12 @@ static constexpr float FF_TARGET_BACKLOG_FRAMES = 3648.0f; // ~2 emulated frames
 static constexpr int FF_MAX_PENDING_FRAMES = 32768;
 // How long (output frames, 0.75 s) to wait after fast-forward starts before trusting the measured FPS
 static constexpr int FF_MEASUREMENT_DELAY_FRAMES = 36000;
+// Steady music: queued before a song starts (besides one callback's worth), its fades, and the
+// length over which a jump in the game's sound is smoothed (output frames)
+static constexpr int STEADY_START_FRAMES = 3200;
+static constexpr int STEADY_FADE_IN_FRAMES = 1440;
+static constexpr int STEADY_FADE_OUT_FRAMES = 2880;
+static constexpr int SMOOTH_FRAMES = 240;
 
 OboeCallback::OboeCallback(int volume, void (*onErrorCallback)(void), std::ostream* recordingStream) : _volume(volume), onErrorCallback(onErrorCallback), _recordingStream(recordingStream) {
     audioSampleFrac = 0;
@@ -31,8 +37,15 @@ OboeCallback::OboeCallback(int volume, void (*onErrorCallback)(void), std::ostre
     ffSampleFrac = 0;
     ffSmoothedRatio = 0;
     ffElapsedFrames = 0;
-    steadyWasActive = false;
-    steadyPrimed = false;
+    steadyState = SteadyState::Off;
+    steadySong = 0;
+    steadyFadeIn = 0;
+    steadyFadeOut = 0;
+    gameSoundJumped = false;
+    gameSoundPresent = false;
+    smoothLeft = 0;
+    smoothOffset[0] = smoothOffset[1] = 0;
+    lastGameSample[0] = lastGameSample[1] = 0;
     ffBuffer.resize(FF_MAX_READ_FRAMES * 2);
     steadyBuffer.resize(FF_MAX_READ_FRAMES * 2);
 }
@@ -52,18 +65,17 @@ OboeCallback::onAudioReady(oboe::AudioStream *stream, void *audioData, int32_t n
     double skew = std::clamp(60.0 / INTERNAL_FRAME_RATE, 0.995, 1.005);
     currentInstance->setAudioOutputSkew(skew);
 
-    int num_out;
+    s16* out = (s16*) audioData;
+    int produced;
 
     if (isFastForwardEnabled)
     {
+        if (!wasFastForwarding)
+            gameSoundJumped = true;
         wasFastForwarding = true;
-        num_out = readFastForwardAudio(currentInstance.get(), (s16*) audioData, len);
-
-        if (num_out < 1)
-        {
-            memset(audioData, 0, len * sizeof(s16) * 2);
-            return oboe::DataCallbackResult::Continue;
-        }
+        // The game's own sound, time-stretched (with steady music on, the game's songs are muted in
+        // it, so this is just its sound effects: menus, items, moves, cries).
+        produced = stretchGameAudio(currentInstance.get(), out, len);
     }
     else
     {
@@ -77,10 +89,7 @@ OboeCallback::onAudioReady(oboe::AudioStream *stream, void *audioData, int32_t n
             ffElapsedFrames = 0;
             ffStretcher.reset();
             discardAudioBacklog(currentInstance.get(), len * 2);
-            MelonDSAndroid::StereoRing& steadyRing = currentInstance->steadyMusicOutput();
-            steadyRing.drop(steadyRing.size());
-            steadyWasActive = false;
-            steadyPrimed = false;
+            gameSoundJumped = true;
         }
         else if (currentInstance->getAudioOutputSize() > NORMAL_MAX_BACKLOG_FRAMES)
         {
@@ -88,29 +97,17 @@ OboeCallback::onAudioReady(oboe::AudioStream *stream, void *audioData, int32_t n
             // At normal speed, keep the queued audio as short as the original buffer
             // allowed, so the sound never lags behind the game.
             discardAudioBacklog(currentInstance.get(), NORMAL_MAX_BACKLOG_FRAMES * 3 / 4);
+            gameSoundJumped = true;
         }
 
-        int len_in = getNumSamplesOut(len);
-        if (len_in > numFrames) len_in = numFrames;
-
-        int num_in = currentInstance->readAudioOutput((s16*) audioData, len_in);
-
-        if (num_in < 1)
-        {
-            memset(audioData, 0, len * sizeof(s16) * 2);
-            return oboe::DataCallbackResult::Continue;
-        }
-
-        if (num_in < len_in)
-        {
-            int last = num_in - 1;
-
-            for (int i = num_in; i < len_in; i++)
-                ((u32*)audioData)[i] = ((u32*)audioData)[last];
-        }
-
-        num_out = len_in;
+        produced = readNormalAudio(currentInstance.get(), out, len);
     }
+
+    if (produced < 1)
+        memset(out, 0, len * sizeof(s16) * 2);
+    smoothGameSound(out, len, produced > 0);
+    mixSteadyMusic(currentInstance.get(), out, len);
+    const int num_out = len;
 
     if (_volume < 256)
     {
@@ -125,52 +122,116 @@ OboeCallback::onAudioReady(oboe::AudioStream *stream, void *audioData, int32_t n
     return oboe::DataCallbackResult::Continue;
 }
 
-int OboeCallback::readFastForwardAudio(MelonDSAndroid::MelonInstance* instance, s16* out, int numFrames)
+int OboeCallback::readNormalAudio(MelonDSAndroid::MelonInstance* instance, s16* out, int numFrames)
 {
-    const bool steady = instance->isSteadyMusicActive();
+    int len_in = getNumSamplesOut(numFrames);
+    if (len_in > numFrames) len_in = numFrames;
 
-    // The game's own sound, time-stretched (with steady music on, the game's songs are muted in
-    // it, so this is just its sound effects: menus, items, moves, cries).
-    int produced = stretchGameAudio(instance, out, numFrames);
-    if (produced < 1)
-        memset(out, 0, numFrames * sizeof(s16) * 2);
+    int num_in = instance->readAudioOutput(out, len_in);
+    if (num_in < 1)
+        return 0;
 
+    for (int i = num_in; i < numFrames; i++)
+    {
+        out[i * 2] = out[(num_in - 1) * 2];
+        out[i * 2 + 1] = out[(num_in - 1) * 2 + 1];
+    }
+
+    return numFrames;
+}
+
+// Where the game's sound jumps, the difference is added at first and let go over a few milliseconds.
+void OboeCallback::smoothGameSound(s16* out, int numFrames, bool present)
+{
+    if (gameSoundJumped || present != gameSoundPresent)
+    {
+        for (int c = 0; c < 2; c++)
+            smoothOffset[c] = lastGameSample[c] - out[c];
+        smoothLeft = SMOOTH_FRAMES;
+    }
+    gameSoundJumped = false;
+    gameSoundPresent = present;
+
+    for (int i = 0; i < numFrames && smoothLeft > 0; i++, smoothLeft--)
+        for (int c = 0; c < 2; c++)
+            out[i * 2 + c] = (s16) std::clamp(out[i * 2 + c] + smoothOffset[c] * smoothLeft / SMOOTH_FRAMES, -32768, 32767);
+
+    for (int c = 0; c < 2; c++)
+        lastGameSample[c] = out[(numFrames - 1) * 2 + c];
+}
+
+// The song at normal speed from the copy console, mixed in: faded in when it is taken from the
+// game, and faded out when the game changes songs.
+void OboeCallback::mixSteadyMusic(MelonDSAndroid::MelonInstance* instance, s16* out, int numFrames)
+{
     MelonDSAndroid::StereoRing& ring = instance->steadyMusicOutput();
-    if (!steady)
-    {
-        if (steadyWasActive)
-        {
-            steadyWasActive = false;
-            steadyPrimed = false;
-            ring.drop(ring.size());
-        }
-        return produced;
-    }
-    steadyWasActive = true;
+    const bool active = instance->isSteadyMusicActive();
+    const u64 song = instance->steadyMusicStart();
 
-    // The song at normal speed from the copy console, mixed in
-    int queued = ring.size();
-    // Keep the music close to the game: never more than ~0.1 s queued
-    if (queued > 4800)
+    // The song playing is over: what is queued of it fades out
+    if (steadyState != SteadyState::Off && steadyState != SteadyState::FadingOut && (!active || song != steadySong))
     {
-        ring.drop(queued - 2400);
-        queued = 2400;
+        if (steadyState == SteadyState::Playing)
+        {
+            steadyState = SteadyState::FadingOut;
+            steadyFadeOut = STEADY_FADE_OUT_FRAMES;
+        }
+        else
+            steadyState = SteadyState::Off;
     }
-    // Start once a little has queued, so the first callbacks don't run dry
-    if (!steadyPrimed)
+
+    if (steadyState == SteadyState::Off)
     {
-        if (queued < numFrames + 1600)
-            return numFrames;
-        steadyPrimed = true;
+        if (!active)
+        {
+            ring.drop(ring.size());
+            return;
+        }
+        ring.dropTo(song);
+        steadySong = song;
+        steadyState = SteadyState::Filling;
+    }
+
+    // Started once some is queued, so that it doesn't run dry at once
+    if (steadyState == SteadyState::Filling)
+    {
+        if (ring.size() < numFrames + STEADY_START_FRAMES)
+            return;
+        steadyState = SteadyState::Playing;
+        steadyFadeIn = STEADY_FADE_IN_FRAMES;
     }
 
     int want = std::min(numFrames, (int) steadyBuffer.size() / 2);
-    int got = ring.read(steadyBuffer.data(), want);
-    for (int i = 0; i < got * 2; i++)
-        out[i] = (s16) std::clamp((int) out[i] + (int) steadyBuffer[i], -32768, 32767);
-    if (got < want)
-        steadyPrimed = false;
-    return numFrames;
+    if (steadyState == SteadyState::FadingOut)
+    {
+        want = std::min(want, steadyFadeOut);
+        // (Up to where the next song begins, if it is there already)
+        if (active && song != steadySong)
+            want = song > ring.position() ? (int) std::min<u64>(want, song - ring.position()) : 0;
+    }
+    const int got = ring.read(steadyBuffer.data(), want);
+    const bool ranOut = got < want;
+
+    for (int i = 0; i < got; i++)
+    {
+        float gain = 1.0f;
+        if (steadyFadeIn > 0)
+            gain = 1.0f - (float) steadyFadeIn-- / STEADY_FADE_IN_FRAMES;
+        if (steadyState == SteadyState::FadingOut)
+            gain *= (float) steadyFadeOut-- / STEADY_FADE_OUT_FRAMES;
+        if (ranOut)
+            gain *= std::min(1.0f, (float) (got - i) / SMOOTH_FRAMES);
+        for (int c = 0; c < 2; c++)
+            out[i * 2 + c] = (s16) std::clamp(out[i * 2 + c] + (int) std::lrintf(steadyBuffer[i * 2 + c] * gain), -32768, 32767);
+    }
+
+    if (steadyState == SteadyState::FadingOut)
+    {
+        if (steadyFadeOut <= 0 || got < numFrames)
+            steadyState = SteadyState::Off;
+    }
+    else if (ranOut)
+        steadyState = SteadyState::Filling;
 }
 
 int OboeCallback::stretchGameAudio(MelonDSAndroid::MelonInstance* instance, s16* out, int numFrames)

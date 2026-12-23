@@ -33,6 +33,27 @@ Frame* FrameQueue::getRenderFrame()
 Frame* FrameQueue::getPresentFrame(std::optional<std::chrono::time_point<std::chrono::steady_clock>> deadline)
 {
     std::unique_lock lock(frameLock);
+    trackDisplayRate();
+
+    if (sequential)
+    {
+        if (presentQueue.empty())
+            return previousFrame;
+
+        while (presentQueue.size() > MAX_SEQUENTIAL_BACKLOG)
+        {
+            freeQueue.push(presentQueue.back());
+            presentQueue.pop_back();
+        }
+
+        if (previousFrame)
+            freeQueue.push(previousFrame);
+
+        // The oldest one
+        previousFrame = presentQueue.back();
+        presentQueue.pop_back();
+        return previousFrame;
+    }
 
     if (presentQueue.empty()) {
         bool hasNewFrame = false;
@@ -60,6 +81,41 @@ Frame* FrameQueue::getPresentFrame(std::optional<std::chrono::time_point<std::ch
     presentQueue.clear();
     previousFrame = frame;
     return frame;
+}
+
+// (Called with the lock held.) A display's rate is taken from how often it asks for a frame, over
+// half a second. It counts as fast from 105 a second, with room for a few missed refreshes at 120.
+void FrameQueue::trackDisplayRate()
+{
+    const auto now = std::chrono::steady_clock::now();
+    const double elapsed = std::chrono::duration<double>(now - displayWindowStart).count();
+    if (elapsed > 1.0)
+    {
+        // First frame, or back from a pause
+        displayWindowStart = now;
+        displayRequests = 0;
+        return;
+    }
+
+    displayRequests++;
+    if (elapsed >= 0.5)
+    {
+        displayFast = displayRequests / elapsed >= 105.0;
+        displayWindowStart = now;
+        displayRequests = 0;
+    }
+}
+
+void FrameQueue::setSequential(bool enabled)
+{
+    std::unique_lock lock(frameLock);
+    sequential = enabled;
+}
+
+bool FrameQueue::isDisplayFast()
+{
+    std::unique_lock lock(frameLock);
+    return displayFast;
 }
 
 void FrameQueue::validateRenderFrame(Frame* frame, int requiredWidth, int requiredHeight)

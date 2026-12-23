@@ -7,4 +7,5 @@ data class RuntimeRendererConfiguration(
     val videoFiltering: VideoFiltering,
     val resolutionScaling: Int,
     val renderStrategy: RenderStrategy,
+    val highRefreshRate: Boolean,
 )

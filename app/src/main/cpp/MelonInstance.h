@@ -54,6 +54,7 @@ public:
     void setAudioOutputSkew(double skew);
     bool isSteadyMusicActive() { return steadyMusic.isActive(); }
     StereoRing& steadyMusicOutput() { return steadyMusic.output(); }
+    u64 steadyMusicStart() { return steadyMusic.songStart(); }
     bool takeScreenshot();
     void loadCheats(std::list<Cheat> cheats);
     int sendNetPacket(u8* data, int length);

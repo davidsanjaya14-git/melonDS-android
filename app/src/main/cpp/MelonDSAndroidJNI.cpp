@@ -46,6 +46,9 @@ bool paused;
 std::atomic_bool isThreadReallyPaused = false;
 int observedFrames = 0;
 float fps = 0;
+// 120 fps mode: pictures drawn besides the emulated frames, and how many a second (for the FPS counter)
+int aheadFramesDrawn = 0;
+float aheadFps = 0;
 int targetFps;
 float fastForwardSpeedMultiplier;
 bool limitFps = true;
@@ -298,7 +301,7 @@ Java_me_magnum_melonds_MelonEmulator_presentFrame(JNIEnv* env, jobject thiz, jlo
 JNIEXPORT jfloat JNICALL
 Java_me_magnum_melonds_MelonEmulator_getFPS(JNIEnv* env, jobject thiz)
 {
-    return fps;
+    return fps + aheadFps;
 }
 
 JNIEXPORT void JNICALL
@@ -690,6 +693,8 @@ void* emulate(void*)
         observedFrames++;
         if (observedFrames >= 30) {
             fps = (observedFrames * 1000.0) / (lastTick - lastMeasureFpsTick);
+            aheadFps = (aheadFramesDrawn * 1000.0) / (lastTick - lastMeasureFpsTick);
+            aheadFramesDrawn = 0;
             lastMeasureFpsTick = lastTick;
             observedFrames = 0;
         }

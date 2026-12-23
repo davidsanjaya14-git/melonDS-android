@@ -3,6 +3,10 @@
 
 #include <array>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <optional>
 #include <queue>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -34,7 +38,22 @@ public:
     void discardRenderedFrame(Frame* frame);
     void clear();
 
+    // 120 fps mode: the frames are shown one after another, a display refresh each, instead of only
+    // the newest one.
+    void setSequential(bool enabled);
+    // Whether the display is asking for frames fast enough to show 120 a second.
+    bool isDisplayFast();
+
 private:
+    // Frames waiting beyond this are skipped in sequential mode, so that the picture never lags behind.
+    static constexpr std::size_t MAX_SEQUENTIAL_BACKLOG = 3;
+
+    void trackDisplayRate();
+
+    bool sequential = false;
+    std::chrono::time_point<std::chrono::steady_clock> displayWindowStart{};
+    int displayRequests = 0;
+    bool displayFast = false;
     std::mutex frameLock;
     std::condition_variable presentFrameReadyCondition;
     std::array<Frame, FRAME_QUEUE_SIZE> frames{};

@@ -20,6 +20,7 @@
 #include "SDCardArgsBuilder.h"
 
 extern bool isFastForwardEnabled;
+extern int aheadFramesDrawn;
 
 namespace
 {
@@ -30,11 +31,14 @@ namespace
 class AdaptiveInterpolation
 {
 public:
+    // maxRetryWindows: the longest wait before trying again, in windows of half a second
+    explicit AdaptiveInterpolation(int maxRetryWindows = 16) : maxRetryWindows(maxRetryWindows) {}
+
     bool Update(double nowMs, bool requested)
     {
         if (!requested)
         {
-            *this = {};
+            *this = AdaptiveInterpolation(maxRetryWindows);
             return false;
         }
         if (frames && nowMs - lastFrame > 250.0)
@@ -68,7 +72,7 @@ public:
             {
                 enabled = true;
                 healthyWindows = 0;
-                if (retryWindows < 16) retryWindows *= 2;
+                if (retryWindows < maxRetryWindows) retryWindows *= 2;
             }
         }
         else if (frameMs > 17.3)
@@ -81,14 +85,21 @@ public:
         return enabled;
     }
 
+    void HoldOff() { healthyWindows = 0; }
+    void GiveUp() { enabled = false; healthyWindows = 0; }
+
 private:
     static constexpr int WindowFrames = 30;
     double windowStart = 0, lastFrame = 0;
     int frames = 0, lateFrames = 0, healthyWindows = 0, retryWindows = 4;
+    int maxRetryWindows;
     bool enabled = true;
 };
 
 AdaptiveInterpolation adaptiveInterpolation;
+// 120 fps mode falls back to 60 by the same measure, and waits up to about half a minute to try again.
+AdaptiveInterpolation adaptiveInterpolation120(64);
+bool showing120 = false;
 }
 
 using namespace std;
@@ -393,24 +404,28 @@ u32 MelonInstance::runFrame()
         screenHeight = 192 + 1;
     }
 
-    Frame* renderFrame = frameQueue.getRenderFrame();
-
     EGLDisplay currentDisplay = eglGetCurrentDisplay();
-    // Delete old render fence
-    if (renderFrame->renderFence)
-    {
-        eglDestroySyncKHR(currentDisplay, renderFrame->renderFence);
-        renderFrame->renderFence = 0;
-    }
+    auto prepareRenderFrame = [&]() {
+        Frame* newFrame = frameQueue.getRenderFrame();
 
-    // Ensure presentation is finished
-    if (renderFrame->presentFence)
-    {
-        eglWaitSyncKHR(currentDisplay, renderFrame->presentFence, 0);
-    }
+        // Delete old render fence
+        if (newFrame->renderFence)
+        {
+            eglDestroySyncKHR(currentDisplay, newFrame->renderFence);
+            newFrame->renderFence = 0;
+        }
 
-    // Validate frame after ensuring that the frame has finished presenting
-    frameQueue.validateRenderFrame(renderFrame, screenWidth, screenHeight * 2);
+        // Ensure presentation is finished
+        if (newFrame->presentFence)
+        {
+            eglWaitSyncKHR(currentDisplay, newFrame->presentFence, 0);
+        }
+
+        // Validate frame after ensuring that the frame has finished presenting
+        frameQueue.validateRenderFrame(newFrame, screenWidth, screenHeight * 2);
+        return newFrame;
+    };
+    Frame* renderFrame = prepareRenderFrame();
 
     [[unlikely]] if (nds->GPU.GetRenderer3D().NeedsShaderCompile())
     {
@@ -431,14 +446,31 @@ u32 MelonInstance::runFrame()
         nds->GPU.GetRenderer3D().SetOutputTexture(backBuffer, renderFrame->frameTexture);
     }
 
+    // 120 fps mode: the picture shown half a frame ahead of this one
+    Frame* aheadFrame = nullptr;
     {
         const double nowMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
         const bool requested = currentConfiguration->frameInterpolation && !isFastForwardEnabled;
-        nds->GPU.GPU3D.SetInterpolationEnabled(adaptiveInterpolation.Update(nowMs, requested));
+        // 120 fps: OpenGL renderer only, and only while the display really refreshes that often
+        const bool requested120 = requested && currentConfiguration->frameInterpolation120
+            && currentRenderer == Renderer::OpenGl;
+        const bool displayFast = frameQueue.isDisplayFast();
+        if (showing120 && !displayFast)
+            adaptiveInterpolation120.GiveUp(); // (the pictures could not be shown in time)
+        const bool use120 = adaptiveInterpolation120.Update(nowMs, requested120) && displayFast;
+        showing120 = use120;
+        const bool use60 = use120 || adaptiveInterpolation.Update(nowMs, requested);
+        if (requested120 && !use60)
+            adaptiveInterpolation120.HoldOff(); // (too slow even for 60)
+        nds->GPU.GPU3D.SetInterpolationEnabled(use60, use120);
+        frameQueue.setSequential(use120);
+        if (use120)
+            aheadFrame = prepareRenderFrame();
+        nds->GPU.GetRenderer3D().SetAheadTexture(aheadFrame ? aheadFrame->frameTexture : 0);
     }
     u32 nLines = nds->RunFrame();
     retroAchievementsManager->FrameUpdate();
-    steadyMusic.update(currentConfiguration->steadyFastForwardMusic && currentConfiguration->audioSettings.soundEnabled && isFastForwardEnabled,
+    steadyMusic.update(currentConfiguration->steadyFastForwardMusic && currentConfiguration->audioSettings.soundEnabled, isFastForwardEnabled,
                        currentConfiguration->audioSettings.audioInterpolation);
 
     if (!isRendererAccelerated)
@@ -458,6 +490,18 @@ u32 MelonInstance::runFrame()
     }
 
     bool isSleeping = nds->CPUStop & CPUStop_Sleep;
+    if (aheadFrame)
+    {
+        if (!isSleeping && nds->GPU.GetRenderer3D().AheadDrawn())
+        {
+            aheadFrame->renderFence = eglCreateSyncKHR(currentDisplay, EGL_SYNC_FENCE_KHR, nullptr);
+            frameQueue.pushRenderedFrame(aheadFrame);
+            aheadFramesDrawn++;
+        }
+        else
+            frameQueue.discardRenderedFrame(aheadFrame);
+    }
+
     if (!isSleeping) [[likely]]
     {
         renderFrame->renderFence = eglCreateSyncKHR(currentDisplay, EGL_SYNC_FENCE_KHR, nullptr);
@@ -649,7 +693,11 @@ bool MelonInstance::saveState(Savestate* state)
     if (!retroAchievementsManager->DoSavestate(state))
         return false;
 
-    return nds->DoSavestate(state);
+    // (A state never holds the songs silenced for the steady music.)
+    steadyMusic.lendVolumes(true);
+    const bool saved = nds->DoSavestate(state);
+    steadyMusic.lendVolumes(false);
+    return saved;
 }
 
 bool MelonInstance::loadState(Savestate* state)

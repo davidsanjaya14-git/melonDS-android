@@ -46,6 +46,7 @@ import me.magnum.melonds.domain.model.FpsCounterPosition
 import me.magnum.melonds.domain.model.RomInfo
 import me.magnum.melonds.domain.model.RuntimeBackground
 import me.magnum.melonds.domain.model.SaveStateSlot
+import me.magnum.melonds.domain.model.VideoRenderer
 import me.magnum.melonds.domain.model.emulator.EmulatorEvent
 import me.magnum.melonds.domain.model.emulator.EmulatorSessionUpdateAction
 import me.magnum.melonds.domain.model.emulator.FirmwareLaunchResult
@@ -736,7 +737,12 @@ class EmulatorViewModel @Inject constructor(
     private fun startObservingRendererConfiguration() {
         sessionCoroutineScope.launch {
             settingsRepository.observeRenderConfiguration().collectLatest {
-                _runtimeRendererConfiguration.value = RuntimeRendererConfiguration(it.videoFiltering, it.resolutionScaling, it.renderStrategy)
+                _runtimeRendererConfiguration.value = RuntimeRendererConfiguration(
+                    videoFiltering = it.videoFiltering,
+                    resolutionScaling = it.resolutionScaling,
+                    renderStrategy = it.renderStrategy,
+                    highRefreshRate = it.frameInterpolation && it.frameInterpolation120 && it.renderer == VideoRenderer.OPENGL,
+                )
             }
         }
     }

@@ -48,9 +48,12 @@ public:
     // While steady music plays, the game's own songs are silenced (so its sound is just the
     // effects), and given back their volume after. gameVolume: what the game last asked for.
     void setMuted(bool on);
-    // Whether one of the songs is playing in the game now (started, and not paused)
-    bool songSounding() const;
+    // Whether one of the songs is playing in the game now (started, and not paused). paused: another
+    // is paused meanwhile, as the area's song is under a jingle.
+    bool songSounding(bool& paused) const;
     void applyMute();
+    // The songs' own volumes put back for a moment (a state being saved), then silenced again.
+    void lendVolumes(bool give);
     melonDS::s16 gameVolume[16] = {};
     melonDS::u32 mutedPlayers = 0;
 
@@ -66,7 +69,11 @@ private:
     bool seen[16] = {};
     unsigned searchWait = 0;
     bool muted = false;
+    // The songs go silent over a few of the game's frames, not at once (which clicks).
+    static constexpr int MuteSteps = 6;
+    int muteStep = 0;
     melonDS::u8* mutedAt = nullptr;
+    melonDS::s16 lent[16] = {};
     bool fixAfterLoad = false;
 };
 
@@ -79,6 +86,10 @@ public:
     int read(melonDS::s16* data, int frames);
     int size() const;
     void drop(int frames);
+    // Positions count every frame ever written or read. Dropping to one already read does nothing.
+    melonDS::u64 written() const { return writePos.load(std::memory_order_acquire); }
+    melonDS::u64 position() const { return readPos.load(std::memory_order_acquire); }
+    void dropTo(melonDS::u64 pos);
 
 private:
     std::vector<melonDS::s16> buffer;
@@ -98,13 +109,20 @@ public:
     // After a state is loaded, a rewind or a reset.
     void reset();
     // After each of the game's frames, on the emulation thread.
-    void update(bool wanted, int audioInterpolation);
+    // enabled: the setting. fast: fast forward is on. The song taken during fast forward plays on
+    // after it, until the game changes songs: the game's own is further along by then, and going
+    // over to it would skip ahead.
+    void update(bool enabled, bool fast, int audioInterpolation);
+    void lendVolumes(bool give) { watcher.lendVolumes(give); }
 
     // Read by the audio thread.
     bool isActive() const { return active.load(std::memory_order_acquire); }
     StereoRing& output() { return ring; }
+    // Where the current song begins in the output (what is before belongs to the last one)
+    melonDS::u64 songStart() const { return start.load(std::memory_order_acquire); }
 
 private:
+    void prepare();
     bool begin();
     int frame(melonDS::s16* out, int maxFrames);
     void mirrorVolumes();
@@ -118,8 +136,18 @@ private:
     std::vector<melonDS::s16> frameBuffer;
     StereoRing ring;
     std::atomic<bool> active { false };
+    std::atomic<melonDS::u64> start { 0 };
 
-    static constexpr int SettleFrames = 60;
+    // The song is kept this far ahead of the ear (sound frames, 133 ms), so that a stutter of the
+    // emulation is not heard in it.
+    static constexpr int ReserveFrames = 6400;
+    // The copy's frames run at most after one of the game's, while catching up
+    static constexpr int MaxCatchUp = 4;
+
+    // Game frames a new song must have been on before it is taken, and with another song paused
+    // under it: then it may be a jingle, over by the end of that and heard from the game itself.
+    static constexpr int SettleFrames = 15;
+    static constexpr int SettleFramesOverSong = 60;
     // Copy frames in a row with nothing to hear before giving the game's own sound back
     static constexpr int SilentGiveUpFrames = 45;
     int silentFrames = 0;
@@ -128,10 +156,9 @@ private:
     int notSoundingFrames = 0;
     bool playing = false;
     bool gaveUp = false;
-    int wait = 0;
+    int sinceEvent = SettleFramesOverSong;
     int findWait = 0;
     unsigned event = 0;
-    double due = 0, lastMs = 0;
     melonDS::u32 cnt[16] = {};
     int interpolation = -1;
 };

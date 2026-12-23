@@ -1,142 +1,238 @@
 diff --git a/src/GPU3D.cpp b/src/GPU3D.cpp
-index 4a97767..38a03ee 100644
+index 4a97767..be495f2 100644
 --- a/src/GPU3D.cpp
 +++ b/src/GPU3D.cpp
-@@ -540,6 +540,7 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
+@@ -538,8 +538,8 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
+         }
+         // 60 fps: start over from the loaded state.
          InterpListActive = false;
-         InterpPending = false;
-         InterpShowReal = false;
-+        InterpQuarterPending = false;
+-        InterpPending = false;
+-        InterpShowReal = false;
++        InterpCadence = 0;
++        InterpShown = false;
          RawCurrent.clear();
          RawPrevious.clear();
      }
-@@ -2520,6 +2521,7 @@ void GPU3D::VBlank() noexcept
+@@ -2518,13 +2518,18 @@ void GPU3D::VBlank() noexcept
+ 
+                 // 60 fps: only on a steady every-other-frame cadence, and never while the
                  // 3D image is being captured into video memory.
-                 InterpPending = false;
-                 InterpShowReal = false;
-+                InterpQuarterPending = false;
+-                InterpPending = false;
+-                InterpShowReal = false;
++                // 120 fps: also when the game draws a new image every display frame.
++                InterpCadence = 0;
++                InterpShown = false;
                  if (InterpolationEnabled)
                  {
-                     const bool capturing = (NDS.GPU.GPU2D_A.CaptureCnt & (1u << 31)) != 0;
-@@ -2544,6 +2546,7 @@ void GPU3D::VBlank() noexcept
-                 {
-                     RenderFrameIdentical = false;
-                     InterpShowReal = false;
-+                    InterpQuarterPending = InterpQuarters && InterpQuarter[1].NumPolygons;
+-                    const bool capturing = (NDS.GPU.GPU2D_A.CaptureCnt & (1u << 31)) != 0;
+-                    if (VBlankCount - LastFlushVBlank == 2 && !capturing)
+-                        BuildInterpolatedFrame();
++                    // (A capture up to 16 frames ago counts: the game may use it again.)
++                    if (NDS.GPU.GPU2D_A.CaptureCnt & (1u << 31)) LastCaptureVBlank = VBlankCount;
++                    const bool capturing = LastCaptureVBlank && VBlankCount - LastCaptureVBlank <= 16;
++                    const u64 gap = VBlankCount - LastFlushVBlank;
++                    InterpFlushAttributes = FlushAttributes;
++                    if ((gap == 2 || (gap == 1 && InterpEveryFrame)) && !capturing && PairFrames())
++                        InterpCadence = (int)gap;
                  }
              }
+             else
+@@ -2540,11 +2545,8 @@ void GPU3D::VBlank() noexcept
+                     && memcmp(RenderToonTable, ToonTable, 32*2) == 0;
  
-@@ -2588,6 +2591,7 @@ void GPU3D::VBlank() noexcept
+                 // 60 fps: the previous display frame showed the in-between image.
+-                if (InterpShowReal)
+-                {
++                if (InterpShown)
+                     RenderFrameIdentical = false;
+-                    InterpShowReal = false;
+-                }
+             }
+ 
+             RenderDispCnt = DispCnt;
+@@ -2568,7 +2570,10 @@ void GPU3D::VBlank() noexcept
+         {
+             LastFlushVBlank = VBlankCount;
+             if (InterpolationEnabled)
++            {
++                RawOlder.swap(RawPrevious);
+                 RawPrevious.swap(RawCurrent);
++            }
+             else
+                 RawPrevious.clear();
+             RawCurrent.clear();
+@@ -2588,19 +2593,37 @@ void GPU3D::VBlank() noexcept
  
  void GPU3D::VCount215(GPU& gpu) noexcept
  {
+-    if (InterpPending && InterpolationEnabled && !InterpListActive)
 +    RenderAhead = nullptr;
-     if (InterpPending && InterpolationEnabled && !InterpListActive)
++    InterpShown = false;
++    const u64 since = VBlankCount - LastFlushVBlank;
++    if (InterpolationEnabled && InterpCadence && since < (u64)InterpCadence && !InterpListActive)
      {
-         // 60 fps: draw the in-between frame now; the real one follows on the next display
-@@ -2601,7 +2605,11 @@ void GPU3D::VCount215(GPU& gpu) noexcept
-         InterpPending = false;
-         InterpShowReal = true;
-         InterpolatedFrames++;
-+        if (InterpQuarters && InterpQuarter[0].NumPolygons) RenderAhead = &InterpQuarter[0];
+-        // 60 fps: draw the in-between frame now; the real one follows on the next display
+-        // frame. The real list is put back at the next VBlank (a threaded renderer is
+-        // still drawing from this one until VCount144).
+-        InterpRealList = RenderPolygonRAM;
+-        InterpRealCount = RenderNumPolygons;
+-        RenderPolygonRAM = InterpRenderPolygonRAM;
+-        RenderNumPolygons = InterpNumPolygons;
+-        InterpListActive = true;
+-        InterpPending = false;
+-        InterpShowReal = true;
+-        InterpolatedFrames++;
++        // The images to show during the next display frame, at their places on the way from the
++        // game's last image to its new one, which is reached at the end of the cadence.
++        const int whole = 64 * InterpCadence;
++        const int main = (int)since * 64 + (InterpSecond ? InterpSecond : InterpFirst);
++        if (InterpSecond)
++        {
++            SubmitInterpolated((int)since * 64 + InterpFirst, whole, InterpAhead);
++            if (InterpAhead.NumPolygons) RenderAhead = &InterpAhead;
++        }
++        if (main < whole)
++        {
++            // The real list is put back at the next VBlank (a threaded renderer is still drawing
++            // from this one until VCount144).
++            SubmitInterpolated(main, whole, InterpMain);
++            if (InterpMain.NumPolygons)
++            {
++                InterpRealList = RenderPolygonRAM;
++                InterpRealCount = RenderNumPolygons;
++                RenderPolygonRAM = InterpMain.RenderPolygonRAM;
++                RenderNumPolygons = InterpMain.NumPolygons;
++                InterpListActive = true;
++                InterpShown = true;
++                RenderFrameIdentical = false;
++                InterpolatedFrames++;
++            }
++        }
      }
-+    else if (InterpQuarterPending && InterpolationEnabled)
-+        RenderAhead = &InterpQuarter[1];
-+    InterpQuarterPending = false;
      CurrentRenderer->RenderFrame(gpu);
  }
- 
-@@ -3381,8 +3389,12 @@ void InterpPair(const std::vector<InterpRaw>& rawCur, const std::vector<InterpRa
+@@ -3381,14 +3404,19 @@ void InterpPair(const std::vector<InterpRaw>& rawCur, const std::vector<InterpRa
  }
  }
  
 -void GPU3D::SetInterpolationEnabled(bool enabled) noexcept
 +static InterpPairing FramePairing;
 +
-+void GPU3D::SetInterpolationEnabled(bool enabled, bool quarters) noexcept
++void GPU3D::SetInterpolation(bool enabled, bool everyFrame, int first, int second) noexcept
  {
-+    InterpQuarters = enabled && quarters;
-+    if (!InterpQuarters) InterpQuarterPending = false;
++    InterpEveryFrame = everyFrame;
++    InterpFirst = first;
++    InterpSecond = second;
      if (enabled == InterpolationEnabled) return;
      InterpolationEnabled = enabled;
      if (!enabled)
-@@ -3407,6 +3419,7 @@ void GPU3D::InterpClear() noexcept
+     {
+         // The in-between list, if shown, is put back at the next VBlank.
+-        InterpPending = false;
++        InterpCadence = 0;
+         RawCurrent.clear();
+         RawPrevious.clear();
+     }
+@@ -3405,28 +3433,37 @@ void GPU3D::InterpRestoreReal() noexcept
+ void GPU3D::InterpClear() noexcept
+ {
      InterpRestoreReal();
-     InterpPending = false;
-     InterpShowReal = false;
-+    InterpQuarterPending = false;
+-    InterpPending = false;
+-    InterpShowReal = false;
++    InterpCadence = 0;
++    InterpShown = false;
++    LastCaptureVBlank = 0;
      RawCurrent.clear();
      RawPrevious.clear();
      VBlankCount = 0;
-@@ -3424,9 +3437,32 @@ void GPU3D::BuildInterpolatedFrame() noexcept
-         InterpPolygonRAM.resize(2048);
-     }
+     LastFlushVBlank = 0;
+ }
  
+-void GPU3D::BuildInterpolatedFrame() noexcept
++// (At the flush, before the lists move on: RawCurrent is the new frame, RawPrevious the last.)
++bool GPU3D::PairFrames() noexcept
+ {
+-    InterpPending = false;
+-    if (!InterpolationEnabled || RawCurrent.empty() || RawPrevious.empty()) return;
++    if (RawCurrent.empty() || RawPrevious.empty()) return false;
++    InterpPair(RawCurrent, RawPrevious, FramePairing);
++    return FramePairing.Matched * 2 >= RawCurrent.size(); // less: a cut, not motion
++}
+ 
+-    if (InterpVertexRAM.empty())
++// The scene as it was n of `whole` parts of the way from the last frame to the new one, submitted
++// into buffers of its own. (After the flush: RawPrevious is the new frame, RawOlder the last.)
++void GPU3D::SubmitInterpolated(int n, int whole, InterpImage& image) noexcept
++{
++    if (image.VertexRAM.empty())
+     {
+-        InterpVertexRAM.resize(6144);
+-        InterpPolygonRAM.resize(2048);
++        image.VertexRAM.resize(6144);
++        image.PolygonRAM.resize(2048);
+     }
+-
 -    static InterpPairing pairing;
 -    InterpPair(RawCurrent, RawPrevious, pairing);
 -    if (pairing.Matched * 2 < RawCurrent.size()) return; // too different: a cut, not motion
-+    for (InterpImage& image : InterpQuarter) image.NumPolygons = 0;
-+    InterpPair(RawCurrent, RawPrevious, FramePairing);
-+    if (FramePairing.Matched * 2 < RawCurrent.size()) return; // too different: a cut, not motion
-+
-+    InterpNumPolygons = SubmitInterpolated(2, InterpVertexRAM, InterpPolygonRAM, InterpRenderPolygonRAM);
-+    InterpPending = InterpNumPolygons != 0;
-+    if (InterpPending && InterpQuarters)
-+        for (int i = 0; i < 2; i++)
-+        {
-+            InterpImage& image = InterpQuarter[i];
-+            if (image.VertexRAM.empty())
-+            {
-+                image.VertexRAM.resize(6144);
-+                image.PolygonRAM.resize(2048);
-+            }
-+            image.NumPolygons = SubmitInterpolated(i ? 3 : 1, image.VertexRAM, image.PolygonRAM, image.RenderPolygonRAM);
-+        }
-+}
-+
-+// The frame as it was `quarters` quarters of the way from the last one to the new one, submitted
-+// into buffers of its own. Returns its number of polygons.
-+u32 GPU3D::SubmitInterpolated(int quarters, std::vector<Vertex>& vertexRAM, std::vector<Polygon>& polygonRAM,
-+                              std::array<Polygon*,2048>& renderList) noexcept
-+{
++    const std::vector<RawPolygon>& newer = RawPrevious;
++    const std::vector<RawPolygon>& older = RawOlder;
++    std::array<Polygon*,2048>& renderList = image.RenderPolygonRAM;
 +    const InterpPairing& pairing = FramePairing;
-+    const int n = quarters, m = 4 - quarters; // (weights of the new and the last frame)
++    const int m = whole - n; // (weights of the new and the last frame)
  
      // Everything SubmitPolygon touches is saved and put back afterwards.
      Vertex savedTemp[4];
-@@ -3442,8 +3478,8 @@ void GPU3D::BuildInterpolatedFrame() noexcept
+@@ -3442,15 +3479,17 @@ void GPU3D::BuildInterpolatedFrame() noexcept
      Vertex* const savedVertexRAM = CurVertexRAM;
      Polygon* const savedPolygonRAM = CurPolygonRAM;
  
 -    CurVertexRAM = InterpVertexRAM.data();
 -    CurPolygonRAM = InterpPolygonRAM.data();
-+    CurVertexRAM = vertexRAM.data();
-+    CurPolygonRAM = polygonRAM.data();
++    CurVertexRAM = image.VertexRAM.data();
++    CurPolygonRAM = image.PolygonRAM.data();
      NumVertices = NumPolygons = NumOpaquePolygons = 0;
      LastStripPolygon = nullptr;
++    const u32 savedFlush = FlushAttributes;
++    FlushAttributes = InterpFlushAttributes; // (the game may have set the next frame's already)
      InReplay = true;
-@@ -3461,7 +3497,7 @@ void GPU3D::BuildInterpolatedFrame() noexcept
+ 
+-    for (size_t ci = 0; ci < RawCurrent.size(); ci++)
++    for (size_t ci = 0; ci < newer.size(); ci++)
+     {
+-        const RawPolygon& cur = RawCurrent[ci];
++        const RawPolygon& cur = newer[ci];
+         const int nverts = (cur.PolygonMode & 0x1) ? 4 : 3;
+         memcpy(TempVertexBuffer, cur.Vertices, sizeof(cur.Vertices));
+ 
+@@ -3461,11 +3500,11 @@ void GPU3D::BuildInterpolatedFrame() noexcept
          {
              for (int i = 0; i < nverts; i++)
                  for (int c = 0; c < 4; c++)
 -                    TempVertexBuffer[i].Position[c] = (s32)(TempVertexBuffer[i].Position[c] - pairing.ClipMove[c] / 2);
-+                    TempVertexBuffer[i].Position[c] = (s32)(TempVertexBuffer[i].Position[c] - pairing.ClipMove[c] * m / 4);
++                    TempVertexBuffer[i].Position[c] = (s32)(TempVertexBuffer[i].Position[c] - pairing.ClipMove[c] * m / whole);
          }
-         else if (partner >= 0 && (size_t)partner < RawPrevious.size())
+-        else if (partner >= 0 && (size_t)partner < RawPrevious.size())
++        else if (partner >= 0 && (size_t)partner < older.size())
          {
-@@ -3490,19 +3526,19 @@ void GPU3D::BuildInterpolatedFrame() noexcept
+-            const RawPolygon* prev = &RawPrevious[partner];
++            const RawPolygon* prev = &older[partner];
+             // Texture coordinates that all moved alike by at least the polygon's own size in
+             // the texture are a step to another picture of an animation: keep the new value.
+             const u32 tp = cur.TexParam;
+@@ -3490,19 +3529,19 @@ void GPU3D::BuildInterpolatedFrame() noexcept
              {
                  Vertex& v = TempVertexBuffer[i];
                  const Vertex& p = prev->Vertices[i];
 -                for (int c = 0; c < 4; c++) v.Position[c] = (s32)(((s64)v.Position[c] + p.Position[c]) / 2);
 -                for (int c = 0; c < 3; c++) v.Color[c] = (v.Color[c] + p.Color[c]) / 2;
-+                for (int c = 0; c < 4; c++) v.Position[c] = (s32)(((s64)v.Position[c] * n + (s64)p.Position[c] * m) / 4);
-+                for (int c = 0; c < 3; c++) v.Color[c] = (v.Color[c] * n + p.Color[c] * m) / 4;
++                for (int c = 0; c < 4; c++) v.Position[c] = (s32)(((s64)v.Position[c] * n + (s64)p.Position[c] * m) / whole);
++                for (int c = 0; c < 3; c++) v.Color[c] = (v.Color[c] * n + p.Color[c] * m) / whole;
                  for (int c = 0; c < 2; c++)
                  {
                      int d = v.TexCoords[c] - p.TexCoords[c];
 -                    if (!texStep[c] && d > -512 && d < 512) v.TexCoords[c] = (s16)((v.TexCoords[c] + p.TexCoords[c]) / 2);
-+                    if (!texStep[c] && d > -512 && d < 512) v.TexCoords[c] = (s16)((v.TexCoords[c] * n + p.TexCoords[c] * m) / 4);
++                    if (!texStep[c] && d > -512 && d < 512) v.TexCoords[c] = (s16)((v.TexCoords[c] * n + p.TexCoords[c] * m) / whole);
                  }
              }
              const u32 pa = prev->PolygonAttr;
@@ -144,20 +240,20 @@ index 4a97767..38a03ee 100644
              {
                  const u32 a0 = (pa >> 16) & 31, a1 = (polyAttr >> 16) & 31;
 -                polyAttr = (polyAttr & ~0x001F0000u) | (((a0 + a1) / 2) << 16);
-+                polyAttr = (polyAttr & ~0x001F0000u) | (((a0 * m + a1 * n) / 4) << 16);
++                polyAttr = (polyAttr & ~0x001F0000u) | (((a0 * m + a1 * n) / whole) << 16);
              }
          }
  
-@@ -3516,7 +3552,7 @@ void GPU3D::BuildInterpolatedFrame() noexcept
+@@ -3516,7 +3555,7 @@ void GPU3D::BuildInterpolatedFrame() noexcept
          SubmitPolygon();
      }
  
 -    InterpNumPolygons = NumPolygons;
-+    const u32 submitted = NumPolygons;
++    image.NumPolygons = NumPolygons;
      if (NumPolygons)
      {
          u32 io = 0, it = NumOpaquePolygons;
-@@ -3524,12 +3560,12 @@ void GPU3D::BuildInterpolatedFrame() noexcept
+@@ -3524,16 +3563,17 @@ void GPU3D::BuildInterpolatedFrame() noexcept
          {
              Polygon* poly = &CurPolygonRAM[i];
              if (poly->Translucent)
@@ -174,27 +270,33 @@ index 4a97767..38a03ee 100644
              YSort);
      }
  
-@@ -3552,7 +3588,7 @@ void GPU3D::BuildInterpolatedFrame() noexcept
+     InReplay = false;
++    FlushAttributes = savedFlush;
+     memcpy(TempVertexBuffer, savedTemp, sizeof(savedTemp));
+     memcpy(Viewport, savedViewport, sizeof(savedViewport));
+     PolygonMode = savedPolygonMode;
+@@ -3551,8 +3591,6 @@ void GPU3D::BuildInterpolatedFrame() noexcept
+     LastStripPolygon = savedLastStrip;
      CurVertexRAM = savedVertexRAM;
      CurPolygonRAM = savedPolygonRAM;
- 
+-
 -    InterpPending = InterpNumPolygons != 0;
-+    return submitted;
  }
  
  }
 diff --git a/src/GPU3D.h b/src/GPU3D.h
-index 22e55c2..1966181 100644
+index 22e55c2..ce944b1 100644
 --- a/src/GPU3D.h
 +++ b/src/GPU3D.h
-@@ -354,7 +354,23 @@ public:
-     std::array<Polygon*,2048> InterpRealList {};
-     u32 InterpRealCount = 0;
-     u32 InterpolatedFrames = 0;
--    void SetInterpolationEnabled(bool enabled) noexcept;
-+    // 120 fps mode: two more in-between images, at a quarter and at three quarters of the way.
-+    // Each is drawn by the renderer just before the image it comes ahead of (half and real), and
-+    // shown half a display frame earlier (see GLRenderer::RenderFrame).
+@@ -343,19 +343,34 @@ public:
+     bool InReplay = false;
+     std::vector<RawPolygon> RawCurrent;   // frame being submitted
+     std::vector<RawPolygon> RawPrevious;  // last frame that was flushed
+-    u64 VBlankCount = 0, LastFlushVBlank = 0;
+-    bool InterpPending = false;    // an in-between frame is ready to be drawn
+-    bool InterpShowReal = false;   // the real frame must be drawn on the next display frame
++    std::vector<RawPolygon> RawOlder;     // the one before it
++    u64 VBlankCount = 0, LastFlushVBlank = 0, LastCaptureVBlank = 0;
 +    struct InterpImage
 +    {
 +        std::vector<Vertex> VertexRAM;
@@ -202,17 +304,35 @@ index 22e55c2..1966181 100644
 +        std::array<Polygon*,2048> RenderPolygonRAM {};
 +        u32 NumPolygons = 0;
 +    };
-+    bool InterpQuarters = false;             // asked for by the frontend
-+    InterpImage InterpQuarter[2];            // 1/4 and 3/4
-+    bool InterpQuarterPending = false;       // the 3/4 image goes with the next (real) one
++    // The display frames from one of the game's images to the next, if they are interpolated (0: not)
++    int InterpCadence = 0;
++    u32 InterpFlushAttributes = 0;
++    bool InterpShown = false;      // the image drawn last is an in-between one
+     bool InterpListActive = false; // RenderPolygonRAM currently holds the in-between list
+-    std::vector<Vertex> InterpVertexRAM;
+-    std::vector<Polygon> InterpPolygonRAM;
+-    std::array<Polygon*,2048> InterpRenderPolygonRAM {};
+-    u32 InterpNumPolygons = 0;
++    InterpImage InterpMain, InterpAhead;
+     std::array<Polygon*,2048> InterpRealList {};
+     u32 InterpRealCount = 0;
+     u32 InterpolatedFrames = 0;
+-    void SetInterpolationEnabled(bool enabled) noexcept;
+-    void BuildInterpolatedFrame() noexcept;
++
++    // Which images the next display frame shows, in 64ths of it: one at its end (64) in 60 fps mode.
++    // For 120 a second there can be two, the first drawn by the renderer ahead of the usual one
++    // (see GLRenderer::RenderFrame), and everyFrame adds them for a game that draws at 60 itself.
++    int InterpFirst = 64, InterpSecond = 0;
++    bool InterpEveryFrame = false;
 +    const InterpImage* RenderAhead = nullptr; // the image to draw ahead of this frame's, if any
-+    void SetInterpolationEnabled(bool enabled, bool quarters = false) noexcept;
-+    u32 SubmitInterpolated(int quarters, std::vector<Vertex>& vertexRAM, std::vector<Polygon>& polygonRAM,
-+                           std::array<Polygon*,2048>& renderList) noexcept;
-     void BuildInterpolatedFrame() noexcept;
++    void SetInterpolation(bool enabled, bool everyFrame = false, int first = 64, int second = 0) noexcept;
++    bool PairFrames() noexcept;
++    void SubmitInterpolated(int n, int whole, InterpImage& image) noexcept;
      void InterpRestoreReal() noexcept;
      void InterpClear() noexcept;
-@@ -385,6 +401,10 @@ public:
+ };
+@@ -385,6 +400,10 @@ public:
      virtual void SetupAccelFrame() {}
      virtual void PrepareCaptureFrame() {}
      virtual void SetOutputTexture(int buffer, u32 texture) {}

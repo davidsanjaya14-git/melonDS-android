@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cmath>
 #include <ctime>
 #include <chrono>
 #include <EGL/egl.h>
@@ -21,6 +23,7 @@
 
 extern bool isFastForwardEnabled;
 extern int aheadFramesDrawn;
+extern float fastForwardSpeedMultiplier;
 
 namespace
 {
@@ -34,29 +37,32 @@ public:
     // maxRetryWindows: the longest wait before trying again, in windows of half a second
     explicit AdaptiveInterpolation(int maxRetryWindows = 16) : maxRetryWindows(maxRetryWindows) {}
 
-    bool Update(double nowMs, bool requested)
+    // targetMs: how long one of the game's frames should take (less in fast forward)
+    bool Update(double nowMs, bool requested, double targetMs = 1000.0 / 60.0)
     {
+        const double lateMs = targetMs * 1.092, healthyMs = targetMs * 1.038;
         if (!requested)
         {
             *this = AdaptiveInterpolation(maxRetryWindows);
             return false;
         }
-        if (frames && nowMs - lastFrame > 250.0)
+        if (frames && (nowMs - lastFrame > 250.0 || targetMs != lastTargetMs))
         {
-            // paused or resumed: start measuring again
+            // paused, resumed or another speed: start measuring again
             frames = 0;
             lateFrames = 0;
             healthyWindows = 0;
         }
         if (!frames)
             windowStart = nowMs;
-        else if (nowMs - lastFrame > 18.2)
+        else if (nowMs - lastFrame > lateMs)
             lateFrames++;
         lastFrame = nowMs;
+        lastTargetMs = targetMs;
         if (frames++ != WindowFrames) return enabled;
 
         const double frameMs = (nowMs - windowStart) / WindowFrames;
-        const bool overloaded = frameMs > 18.2 && lateFrames >= 8;
+        const bool overloaded = frameMs > lateMs && lateFrames >= 8;
         windowStart = nowMs;
         frames = 1;
         lateFrames = 0;
@@ -67,7 +73,7 @@ public:
         }
         else if (!enabled)
         {
-            healthyWindows = frameMs <= 17.3 ? healthyWindows + 1 : 0;
+            healthyWindows = frameMs <= healthyMs ? healthyWindows + 1 : 0;
             if (healthyWindows >= retryWindows)
             {
                 enabled = true;
@@ -75,7 +81,7 @@ public:
                 if (retryWindows < maxRetryWindows) retryWindows *= 2;
             }
         }
-        else if (frameMs > 17.3)
+        else if (frameMs > healthyMs)
             healthyWindows = 0;
         else if (++healthyWindows >= 16)
         {
@@ -90,7 +96,7 @@ public:
 
 private:
     static constexpr int WindowFrames = 30;
-    double windowStart = 0, lastFrame = 0;
+    double windowStart = 0, lastFrame = 0, lastTargetMs = 0;
     int frames = 0, lateFrames = 0, healthyWindows = 0, retryWindows = 4;
     int maxRetryWindows;
     bool enabled = true;
@@ -98,8 +104,36 @@ private:
 
 AdaptiveInterpolation adaptiveInterpolation;
 // 120 fps mode falls back to 60 by the same measure, and waits up to about half a minute to try again.
-AdaptiveInterpolation adaptiveInterpolation120(64);
-bool showing120 = false;
+// (Apart for fast forward, which can be too much for a scene that is fine at normal speed.)
+AdaptiveInterpolation adaptiveInterpolation120(64), adaptiveInterpolation120Fast(64);
+bool showing120 = false, showing120Fast = false;
+
+// 120 fps mode: which pictures each of the game's display frames shows, at even steps of the game's
+// time whatever its speed. In 64ths of a display frame: 32 and 64 at normal speed (a picture every
+// half frame), and at 1.5x one every 48: 48, then 32, then 16 and 64, and so on.
+class PictureSchedule
+{
+public:
+    void Next(float speed, int& first, int& second)
+    {
+        const int step = std::clamp((int) std::lround(32 * speed), 32, 64);
+        if (step != lastStep) next = lastStep = step;
+        first = next;
+        next += step;
+        second = 0;
+        if (next <= 64)
+        {
+            second = next;
+            next += step;
+        }
+        next -= 64;
+    }
+    void Reset() { lastStep = 0; }
+
+private:
+    int next = 0, lastStep = 0;
+};
+PictureSchedule pictureSchedule;
 }
 
 using namespace std;
@@ -451,18 +485,33 @@ u32 MelonInstance::runFrame()
     {
         const double nowMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
         const bool requested = currentConfiguration->frameInterpolation && !isFastForwardEnabled;
-        // 120 fps: OpenGL renderer only, and only while the display really refreshes that often
-        const bool requested120 = requested && currentConfiguration->frameInterpolation120
+        // 120 fps: OpenGL renderer only, up to 2x speed (past that the game alone makes more frames
+        // than the display shows), and only while the display really refreshes that often
+        const bool available120 = currentConfiguration->frameInterpolation && currentConfiguration->frameInterpolation120
             && currentRenderer == Renderer::OpenGl;
+        const float speed = isFastForwardEnabled ? fastForwardSpeedMultiplier : 1.0f;
         const bool displayFast = frameQueue.isDisplayFast();
-        if (showing120 && !displayFast)
-            adaptiveInterpolation120.GiveUp(); // (the pictures could not be shown in time)
-        const bool use120 = adaptiveInterpolation120.Update(nowMs, requested120) && displayFast;
+        AdaptiveInterpolation& adaptive120 = isFastForwardEnabled ? adaptiveInterpolation120Fast : adaptiveInterpolation120;
+        if (!available120)
+        {
+            adaptiveInterpolation120.Update(nowMs, false);
+            adaptiveInterpolation120Fast.Update(nowMs, false);
+        }
+        else if (showing120 && showing120Fast == isFastForwardEnabled && !displayFast)
+            adaptive120.GiveUp(); // (the pictures could not be shown in time)
+        const bool use120 = available120 && speed >= 1.0f && speed <= 2.0f
+            && adaptive120.Update(nowMs, true, 1000.0 / 60.0 / speed) && displayFast;
         showing120 = use120;
+        showing120Fast = isFastForwardEnabled;
         const bool use60 = use120 || adaptiveInterpolation.Update(nowMs, requested);
-        if (requested120 && !use60)
-            adaptiveInterpolation120.HoldOff(); // (too slow even for 60)
-        nds->GPU.GPU3D.SetInterpolationEnabled(use60, use120);
+        if (requested && available120 && !use60)
+            adaptive120.HoldOff(); // (too slow even for 60)
+        int firstPicture = 64, secondPicture = 0;
+        if (use120)
+            pictureSchedule.Next(speed, firstPicture, secondPicture);
+        else
+            pictureSchedule.Reset();
+        nds->GPU.GPU3D.SetInterpolation(use60, use120, firstPicture, secondPicture);
         frameQueue.setSequential(use120);
         if (use120)
             aheadFrame = prepareRenderFrame();

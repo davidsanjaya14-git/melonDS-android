@@ -24,10 +24,17 @@ private:
     TimeStretcher ffStretcher;
     // Steady fast forward music: the copy console's song at normal speed (SteadyMusic.h)
     enum class SteadyState { Off, Filling, Playing, FadingOut };
-    SteadyState steadyState;
-    melonDS::u64 steadySong;    // where the song being played begins in its queue
-    int steadyFadeIn;           // frames of the fade in still to go
-    int steadyFadeOut;          // frames of the fade out still to go
+    struct SteadyVoice
+    {
+        SteadyState state = SteadyState::Off;
+        melonDS::u64 song = 0;  // where the song being played begins in its queue
+        bool resuming = false;  // held for a jingle, and going on where it was
+        int fadeIn = 0;         // frames of the fade in still to go, and its length
+        int fadeInLength = 1;
+        int fadeOut = 0;        // the same of the fade out
+        int fadeOutLength = 1;
+    };
+    SteadyVoice steadyVoices[MelonDSAndroid::SteadyMusic::VoiceCount];
     std::vector<melonDS::s16> steadyBuffer;
     // The game's own sound: a jump in it (fast forward switched, audio dropped or run out) is
     // smoothed over instead of clicking
@@ -49,7 +56,7 @@ private:
     int getNumSamplesOut(int len);
     int stretchGameAudio(MelonDSAndroid::MelonInstance* instance, melonDS::s16* out, int numFrames);
     int readNormalAudio(MelonDSAndroid::MelonInstance* instance, melonDS::s16* out, int numFrames);
-    void mixSteadyMusic(MelonDSAndroid::MelonInstance* instance, melonDS::s16* out, int numFrames);
+    void mixSteadyMusic(MelonDSAndroid::SteadyMusic::Voice& voice, SteadyVoice& own, melonDS::s16* out, int numFrames);
     void smoothGameSound(melonDS::s16* out, int numFrames, bool present);
     void discardAudioBacklog(MelonDSAndroid::MelonInstance* instance, int keepFrames);
 };

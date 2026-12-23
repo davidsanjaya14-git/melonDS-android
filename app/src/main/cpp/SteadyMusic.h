@@ -22,7 +22,7 @@ namespace MelonDSAndroid
 {
 
 // The game's sound commands, read as they are sent (NitroSDK SND_FlushCommand, IPC tag 7):
-// which of the 16 sequence players play a song, and a count that moves when a song starts or stops.
+// which of the 16 sequence players play a song, and when one starts, stops or is paused.
 class SoundCommandWatcher
 {
 public:
@@ -40,18 +40,28 @@ public:
     static int playerTracks(const melonDS::u8* players, int p);
     melonDS::u8* findPlayers();
 
+    // The players a song was started on (by its tracks: some long effects count as songs too)
     melonDS::u32 musicOn = 0;
-    unsigned musicEvent = 0;
     melonDS::u32 streamChannels = 0, sampleChannels = 0;
     melonDS::u8* players = nullptr;
 
-    // While steady music plays, the game's own songs are silenced (so its sound is just the
-    // effects), and given back their volume after. gameVolume: what the game last asked for.
-    void setMuted(bool on);
-    // Whether one of the songs is playing in the game now (started, and not paused). paused: another
-    // is paused meanwhile, as the area's song is under a jingle.
-    bool songSounding(bool& paused) const;
-    void applyMute();
+    // What a player's song is doing in the game now
+    enum class Song { None, Waiting, Paused, Sounding };
+    Song status(int p) const;
+    // Whether the last one came to its end, rather than being stopped by the game
+    bool endedItself(int p) const { return !stopped[p]; }
+    // Which song it is: moves with each one started on the player
+    unsigned songId[16] = {};
+    // Moves with each command for the player's tracks (their volume, which of them are heard)
+    unsigned trackCommands[16] = {};
+    // Game frames since the song was started
+    int age[16] = {};
+
+    // While steady music plays, the songs it plays are silenced in the game (so the game's sound is
+    // just the effects), and given back their volume after. gameVolume: what the game last asked for.
+    // Once a frame. A song goes silent over a few frames, not at once (which clicks), but for those
+    // in atOnce, which have hardly begun.
+    void mute(melonDS::u32 wanted, melonDS::u32 atOnce);
     // The songs' own volumes put back for a moment (a state being saved), then silenced again.
     void lendVolumes(bool give);
     melonDS::s16 gameVolume[16] = {};
@@ -61,17 +71,15 @@ private:
     static void onSend(void* user, melonDS::u32 word);
     void commands(melonDS::u32 cmd);
     int tracks(melonDS::u32 base, melonDS::u32 offset);
-    bool song(int p) const;
     melonDS::u8* ram(melonDS::u32 addr);
     melonDS::u32 read32(melonDS::u32 addr);
 
     melonDS::NDS* nds = nullptr;
     bool seen[16] = {};
     unsigned searchWait = 0;
-    bool muted = false;
-    // The songs go silent over a few of the game's frames, not at once (which clicks).
+    bool started[16] = {}, stopped[16] = {};
     static constexpr int MuteSteps = 6;
-    int muteStep = 0;
+    int muteStep[16] = {};
     melonDS::u8* mutedAt = nullptr;
     melonDS::s16 lent[16] = {};
     bool fixAfterLoad = false;
@@ -109,58 +117,75 @@ public:
     // After a state is loaded, a rewind or a reset.
     void reset();
     // After each of the game's frames, on the emulation thread.
-    // enabled: the setting. fast: fast forward is on. The song taken during fast forward plays on
+    // enabled: the setting. fast: fast forward is on. A song taken during fast forward plays on
     // after it, until the game changes songs: the game's own is further along by then, and going
     // over to it would skip ahead.
     void update(bool enabled, bool fast, int audioInterpolation);
     void lendVolumes(bool give) { watcher.lendVolumes(give); }
 
-    // Read by the audio thread.
-    bool isActive() const { return active.load(std::memory_order_acquire); }
-    StereoRing& output() { return ring; }
-    // Where the current song begins in the output (what is before belongs to the last one)
-    melonDS::u64 songStart() const { return start.load(std::memory_order_acquire); }
+    // Two songs at most: the area's (or the battle's), and a jingle the game pauses it for. Each
+    // has a copy of the console to itself and a queue of its own, read by the audio thread.
+    enum class Mode { Off, Hold, Play };
+    struct Voice
+    {
+        StereoRing ring { 16384 };
+        std::atomic<Mode> mode { Mode::Off };
+        // Where the current song begins in the queue (what is before belongs to the last one)
+        std::atomic<melonDS::u64> start { 0 };
+        // Taken as the song began: its first note is not to be faded in
+        std::atomic<bool> fromStart { false };
+
+        std::unique_ptr<melonDS::NDS> copy;
+        int player = -1;
+        unsigned songId = 0;
+        unsigned trackCommands = 0;
+        int updates = 0;        // the game's frames since it was taken
+        int gameFrames = 0;     // the game's frames the song has played for
+        int copyFrames = 0;     // the copy's
+        int lastFrame = 0;      // the copy's frame to stop at, once the game is done with the song (0: not yet)
+        int silentFrames = 0;
+        int interpolation = -1;
+    };
+    static constexpr int VoiceCount = 2;
+    Voice& voice(int i) { return voices[i]; }
 
 private:
-    void prepare();
-    bool begin();
-    int frame(melonDS::s16* out, int maxFrames);
-    void mirrorVolumes();
-    void quietChannels(melonDS::u32 channels);
-    void end();
+    void prepare(Voice& v);
+    bool begin(Voice& v, int player);
+    bool take(Voice& v);
+    void run(Voice& v, int audioInterpolation);
+    int frame(Voice& v, melonDS::s16* out, int maxFrames);
+    melonDS::u8* copyPlayers(Voice& v);
+    void mirrorVolumes(Voice& v);
+    SoundCommandWatcher::Song inGame(const Voice& v) const;
+    void stop(Voice*& v);
+    void stopAll();
 
     melonDS::NDS* live = nullptr;
     SoundCommandWatcher watcher;
-    std::unique_ptr<melonDS::NDS> copy;
     std::vector<melonDS::u8> state;
     std::vector<melonDS::s16> frameBuffer;
-    StereoRing ring;
-    std::atomic<bool> active { false };
-    std::atomic<melonDS::u64> start { 0 };
+    Voice voices[VoiceCount];
+    Voice* song = nullptr;
+    Voice* jingle = nullptr;
+    unsigned gaveUp[16] = {};   // songs left to the game, by their id
 
-    // The song is kept this far ahead of the ear (sound frames, 133 ms), so that a stutter of the
+    // A song is kept this far ahead of the ear (sound frames, 133 ms), so that a stutter of the
     // emulation is not heard in it.
     static constexpr int ReserveFrames = 6400;
-    // The copy's frames run at most after one of the game's, while catching up
+    // A copy's frames run at most after one of the game's, while catching up
     static constexpr int MaxCatchUp = 4;
-
-    // Game frames a new song must have been on before it is taken, and with another song paused
-    // under it: then it may be a jingle, over by the end of that and heard from the game itself.
-    static constexpr int SettleFrames = 15;
-    static constexpr int SettleFramesOverSong = 60;
+    // A song this young (the game's frames) is taken as from its beginning. The commands that follow
+    // its start are waited for this long before its sound is made.
+    static constexpr int YoungFrames = 6;
+    static constexpr int StartWait = 3;
+    // A jingle over in the game within this many of its frames is played to its end, and the
+    // song under it waits; and frames more for its last notes to die away.
+    static constexpr int JingleFrames = 480;
+    static constexpr int ReleaseFrames = 12;
     // Copy frames in a row with nothing to hear before giving the game's own sound back
     static constexpr int SilentGiveUpFrames = 45;
-    int silentFrames = 0;
-    // Game frames to wait for a new song to start playing before leaving it to the game
-    static constexpr int NotSoundingGiveUpFrames = 600;
-    int notSoundingFrames = 0;
-    bool playing = false;
-    bool gaveUp = false;
-    int sinceEvent = SettleFramesOverSong;
-    int findWait = 0;
-    unsigned event = 0;
-    melonDS::u32 cnt[16] = {};
-    int interpolation = -1;
+    static constexpr int SilentStartGiveUpFrames = 180;
 };
 
 }

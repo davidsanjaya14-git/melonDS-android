@@ -22,7 +22,7 @@ void SoundCommandWatcher::attach(NDS* n)
 {
     nds = n;
     musicOn = 0;
-    musicEvent++;
+    mutedPlayers = 0;
     streamChannels = sampleChannels = 0;
     players = nullptr;
     searchWait = 0;
@@ -50,13 +50,17 @@ void SoundCommandWatcher::resumed()
     std::fill(seen, seen + 16, false);
     // (A state saved while the songs were silenced has them silent: given back their volume
     // once the players are found again.)
-    muted = false;
     mutedPlayers = 0;
     fixAfterLoad = true;
     players = nullptr;
     searchWait = 0;
     streamChannels = sampleChannels = 0;
-    musicEvent++;
+    for (int p = 0; p < 16; p++)
+    {
+        songId[p]++;
+        started[p] = true;
+        age[p] = 1000;
+    }
 }
 
 u8* SoundCommandWatcher::ram(u32 addr)
@@ -107,27 +111,34 @@ void SoundCommandWatcher::commands(u32 cmd)
             seen[a0] = true;
             gameVolume[a0] = 0; // (the sound processor starts a player at full: PlayerInit)
             mutedPlayers &= ~(1u << a0);
-            if (music) { musicOn |= 1u << a0; musicEvent++; }
-            else if (musicOn >> a0 & 1) { musicOn &= ~(1u << a0); musicEvent++; }
+            songId[a0]++;
+            started[a0] = id == 0x00;
+            stopped[a0] = false;
+            age[a0] = 0;
+            if (music) musicOn |= 1u << a0; else musicOn &= ~(1u << a0);
         }
         else if (id == 0x01 && a0 < 16) // STOP_SEQ
         {
-            if (musicOn >> a0 & 1) { musicOn &= ~(1u << a0); musicEvent++; }
+            stopped[a0] = true;
+            musicOn &= ~(1u << a0);
             mutedPlayers &= ~(1u << a0);
+        }
+        else if (id == 0x03 && a0 < 16) // START_PREPARED_SEQ
+        {
+            started[a0] = true;
+            age[a0] = 0;
         }
         else if (id == 0x06 && a0 < 16 && a1 == 6 && a3 == 2) // PLAYER_PARAM: the player's volume
         {
             gameVolume[a0] = (s16) a2;
-            if (muted && (musicOn >> a0 & 1))
+            if (mutedPlayers >> a0 & 1)
             {
                 const u32 silent = (u16) -32768;
                 memcpy(ram(cmd + 16), &silent, 4);
             }
         }
-        // START_PREPARED_SEQ, PAUSE_SEQ on a song's player: the copy takes the game's state again
-        // (a song paused for a jingle or a battle and going on again stays paused in the copy,
-        // which hears none of the game's commands once started).
-        else if ((id == 0x03 || id == 0x04) && a0 < 16 && song((int)a0)) musicEvent++;
+        // TRACK_PARAM, MUTE_TRACK, ALLOCATABLE_CHANNEL, PLAYER_LOCAL_VAR
+        else if (id >= 0x07 && id <= 0x0A && (a0 & 0xFFFFFF) < 16) trackCommands[a0 & 0xFFFFFF]++;
         else if (id == 26) // LOCK_CHANNEL: 2 or more at once is streamed music, one a sample
             (__builtin_popcount(a0 & 0xFFFF) >= 2 ? streamChannels : sampleChannels) |= a0 & 0xFFFF;
         else if (id == 27) // UNLOCK_CHANNEL
@@ -164,11 +175,6 @@ int SoundCommandWatcher::playerTracks(const u8* pl, int p)
     return n;
 }
 
-bool SoundCommandWatcher::song(int p) const
-{
-    return (musicOn >> p & 1) || playerTracks(players, p) >= 4;
-}
-
 u8* SoundCommandWatcher::findPlayers()
 {
     if (!nds) return nullptr;
@@ -186,6 +192,7 @@ u8* SoundCommandWatcher::findPlayers()
 void SoundCommandWatcher::detect()
 {
     if (!nds) return;
+    for (int& a : age) if (a < 1000) a++;
     if (players && !idsAt(players)) players = nullptr;
     if (!players)
     {
@@ -215,81 +222,63 @@ void SoundCommandWatcher::detect()
         int n = 0;
         for (int t = 0; t < 16; t++) n += pl[8 + t] != 0xFF;
         seen[p] = true;
-        const bool music = n >= 4;
-        if (music == ((musicOn >> p & 1) != 0)) continue;
-        if (music) musicOn |= 1u << p; else musicOn &= ~(1u << p);
-        musicEvent++;
+        started[p] = true;
+        stopped[p] = false;
+        age[p] = 1000;
+        if (n >= 4) musicOn |= 1u << p; else musicOn &= ~(1u << p);
     }
 }
 
-bool SoundCommandWatcher::songSounding(bool& paused) const
+SoundCommandWatcher::Song SoundCommandWatcher::status(int p) const
 {
-    paused = false;
-    if (!idsAt(players)) return true; // (players not found: nothing to wait on)
-    bool sounding = false;
-    for (int p = 0; p < 16; p++)
-    {
-        if (!(musicOn >> p & 1)) continue;
-        const u8* pl = players + p * 0x24;
-        if (!(pl[0] & 1) || playerTracks(players, p) < 4) continue;
-        if (pl[0] & 4) paused = true;
-        else sounding = true;
-    }
-    return sounding;
+    if (!(musicOn >> p & 1) || !idsAt(players)) return Song::None;
+    const u8* pl = players + p * 0x24;
+    // (The sound processor gets to a command a little after it is sent.)
+    if (!(pl[0] & 1)) return age[p] < 30 ? Song::Waiting : Song::None;
+    if (!started[p]) return Song::Waiting;
+    return (pl[0] & 4) ? Song::Paused : Song::Sounding;
 }
 
-void SoundCommandWatcher::setMuted(bool on)
+void SoundCommandWatcher::mute(u32 wanted, u32 atOnce)
 {
-    if (on == muted) return;
-    if (on)
-    {
-        if (!players || !idsAt(players)) return; // (not yet: the songs stay as they are)
-        // The volume the songs have now, to give back after. (Never one of our silences: those
-        // are always given back before the songs are silenced again.)
-        for (int p = 0; p < 16; p++)
-            if (musicOn >> p & 1)
-            {
-                s16 v;
-                memcpy(&v, players + p * 0x24 + 6, 2);
-                gameVolume[p] = v == -32768 ? 0 : v;
-            }
-        muted = true;
-        muteStep = 0;
-        mutedAt = players;
-        return;
-    }
-    muted = false;
     // Given back where they were silenced, even if the players were lost from sight meanwhile
     // (else the game's songs stayed silent from then on).
     u8* at = idsAt(players) ? players : (idsAt(mutedAt) ? mutedAt : nullptr);
-    if (at)
-        for (int p = 0; p < 16; p++)
-            if (mutedPlayers >> p & 1)
-                memcpy(at + p * 0x24 + 6, &gameVolume[p], 2);
-    mutedPlayers = 0;
-    mutedAt = nullptr;
-}
-
-// (Once a frame of the game's.)
-void SoundCommandWatcher::applyMute()
-{
-    if (!muted || !players || !idsAt(players)) return;
-    mutedAt = players;
-    if (muteStep < MuteSteps) muteStep++;
+    if (!at) return;
+    mutedAt = at;
     for (int p = 0; p < 16; p++)
-        if (musicOn >> p & 1)
+    {
+        u8* volume = at + p * 0x24 + 6;
+        const u32 bit = 1u << p;
+        if (wanted & bit)
         {
+            if (!(mutedPlayers & bit))
+            {
+                // The volume it has now, to give back after (one just started may not have got to
+                // what the game asked for yet)
+                s16 v;
+                memcpy(&v, volume, 2);
+                if (age[p] > 3) gameVolume[p] = v == -32768 ? 0 : v;
+                mutedPlayers |= bit;
+                muteStep[p] = atOnce & bit ? MuteSteps : 0;
+            }
+            if (muteStep[p] < MuteSteps) muteStep[p]++;
             // (Volumes are in tenths of a decibel.)
-            const s16 quieter = muteStep >= MuteSteps ? (s16) -32768
-                : (s16) std::max(-32768, gameVolume[p] - 20 * muteStep * muteStep);
-            memcpy(players + p * 0x24 + 6, &quieter, 2);
-            mutedPlayers |= 1u << p;
+            const s16 quieter = muteStep[p] >= MuteSteps ? (s16) -32768
+                : (s16) std::max(-32768, gameVolume[p] - 20 * muteStep[p] * muteStep[p]);
+            memcpy(volume, &quieter, 2);
         }
+        else if (mutedPlayers & bit)
+        {
+            memcpy(volume, &gameVolume[p], 2);
+            mutedPlayers &= ~bit;
+        }
+    }
 }
 
 void SoundCommandWatcher::lendVolumes(bool give)
 {
-    if (!muted || !idsAt(mutedAt)) return;
+    if (!mutedPlayers || !idsAt(mutedAt)) return;
     for (int p = 0; p < 16; p++)
         if (mutedPlayers >> p & 1)
         {
@@ -361,7 +350,10 @@ void StereoRing::drop(int frames)
 // SteadyMusic
 // ---------------------------------------------------------------------------------------------
 
-SteadyMusic::SteadyMusic() : frameBuffer(4096 * 2), ring(16384) {}
+SteadyMusic::SteadyMusic() : frameBuffer(4096 * 2)
+{
+    std::fill(gaveUp, gaveUp + 16, ~0u);
+}
 
 SteadyMusic::~SteadyMusic()
 {
@@ -370,169 +362,219 @@ SteadyMusic::~SteadyMusic()
 
 void SteadyMusic::attach(NDS* n)
 {
-    end();
+    stopAll();
     live = n;
     // DS mode only (the copy is made as a DS)
     if (live && live->ConsoleType == 0)
         watcher.attach(live);
     else
         watcher.detach();
-    event = watcher.musicEvent;
 }
 
 void SteadyMusic::detach()
 {
-    end();
+    stopAll();
     watcher.detach();
     live = nullptr;
-    copy.reset();
+    for (Voice& v : voices) v.copy.reset();
 }
 
 void SteadyMusic::reset()
 {
-    end();
-    gaveUp = false;
-    sinceEvent = SettleFramesOverSong;
+    stopAll();
     watcher.resumed();
-    event = watcher.musicEvent;
+}
+
+SoundCommandWatcher::Song SteadyMusic::inGame(const Voice& v) const
+{
+    return watcher.songId[v.player] == v.songId ? watcher.status(v.player) : SoundCommandWatcher::Song::None;
+}
+
+void SteadyMusic::stop(Voice*& v)
+{
+    if (!v) return;
+    v->mode.store(Mode::Off, std::memory_order_release);
+    v->player = -1;
+    v = nullptr;
+}
+
+void SteadyMusic::stopAll()
+{
+    stop(jingle);
+    stop(song);
+    if (live) watcher.mute(0, 0);
 }
 
 void SteadyMusic::update(bool enabled, bool fast, int audioInterpolation)
 {
+    typedef SoundCommandWatcher::Song Song;
     if (!live || live->ConsoleType != 0)
         return;
 
-    if (enabled && !copy)
-        prepare();
+    if (enabled)
+        for (Voice& v : voices)
+            if (!v.copy)
+            {
+                prepare(v);
+                break; // (one a frame)
+            }
 
-    const bool wanted = enabled && (fast || playing);
+    const bool wanted = enabled && (fast || song || jingle);
     if (wanted)
         watcher.detect();
-
-    if (wanted && watcher.musicOn && !watcher.streamChannels)
+    if (!wanted || watcher.streamChannels || !watcher.players)
     {
-        if (event != watcher.musicEvent)
-        {
-            event = watcher.musicEvent;
-            notSoundingFrames = 0;
-            sinceEvent = 0;
-            end();
-            gaveUp = false;
-        }
-        else if (sinceEvent < SettleFramesOverSong)
-            sinceEvent++;
-
-        bool paused = false;
-        if (fast && !playing && !gaveUp && sinceEvent >= SettleFrames)
-        {
-            if (!watcher.songSounding(paused))
-            {
-                // Not yet: the song has been prepared but not started, or is paused. Taken
-                // only once it plays in the game, else the copy waits for a start it never hears.
-                if (++notSoundingFrames >= NotSoundingGiveUpFrames)
-                    gaveUp = true;
-            }
-            else if (paused && sinceEvent < SettleFramesOverSong)
-                ; // a jingle: left to the game
-            else if (!begin())
-                gaveUp = true;
-            else
-                quietChannels(watcher.sampleChannels);
-        }
-    }
-    else
-    {
-        if (playing) end();
-        gaveUp = false;
-        sinceEvent = SettleFramesOverSong;
-        event = watcher.musicEvent;
-    }
-
-    if (!playing)
-    {
-        watcher.setMuted(false);
-        active.store(false, std::memory_order_release);
+        stopAll();
+        for (int p = 0; p < 16; p++) gaveUp[p] = watcher.songId[p] - 1;
         return;
     }
 
-    if (interpolation != audioInterpolation)
+    // The game's own songs decide: the one followed plays until it stops itself. Another sequence
+    // started over it is an effect, however many tracks it has, and is left to the game.
+    if (song)
     {
-        interpolation = audioInterpolation;
-        copy->SPU.SetInterpolation(static_cast<AudioInterpolation>(audioInterpolation));
+        const Song s = inGame(*song);
+        if (s == Song::Sounding)
+            song->gameFrames++;
+        if (s == Song::None)
+        {
+            Voice* over = song;
+            song = nullptr;
+            if (jingle && !jingle->lastFrame && inGame(*jingle) != Song::None)
+                std::swap(song, jingle);
+            // (A short one that came to its end by itself is a jingle, with nothing under it.)
+            if (!jingle && !song && fast && watcher.endedItself(over->player) && over->gameFrames <= JingleFrames)
+            {
+                over->lastFrame = over->gameFrames + ReleaseFrames;
+                jingle = over;
+            }
+            else
+                stop(over);
+        }
+    }
+    if (jingle && !jingle->lastFrame)
+    {
+        const Song s = inGame(*jingle);
+        if (s == Song::Sounding)
+            jingle->gameFrames++;
+        if (s != Song::None && song && inGame(*song) == Song::Sounding)
+            stop(jingle); // (the song goes on under it after all)
+        else if (s == Song::None)
+        {
+            // Over in the game, which runs faster: played to its end at its own speed
+            if (jingle->gameFrames <= JingleFrames)
+                jingle->lastFrame = jingle->gameFrames + ReleaseFrames;
+            else
+                stop(jingle);
+        }
+    }
+    if (jingle && jingle->lastFrame && jingle->copyFrames >= jingle->lastFrame && jingle->ring.size() < 960)
+        stop(jingle);
+
+    // A new song: taken at once, from its first note.
+    if (fast && (!song || inGame(*song) == Song::Paused) && (!jingle || jingle->lastFrame))
+    {
+        int newest = -1;
+        for (int p = 0; p < 16; p++)
+            if (watcher.status(p) == Song::Sounding && watcher.songId[p] != gaveUp[p]
+                && !(song && song->player == p)
+                && (newest < 0 || watcher.age[p] < watcher.age[newest]))
+                newest = p;
+        if (newest >= 0)
+        {
+            Voice& v = (song ? song : jingle) == &voices[0] ? voices[1] : voices[0];
+            stop(jingle);
+            if (begin(v, newest))
+                (song ? jingle : song) = &v;
+            else
+                gaveUp[newest] = watcher.songId[newest];
+        }
     }
 
-    if (!watcher.players && findWait-- <= 0)
-    {
-        watcher.players = watcher.findPlayers();
-        findWait = 120;
-    }
-    mirrorVolumes();
-    watcher.setMuted(true);
-    watcher.applyMute();
+    u32 silenced = 0, atOnce = 0;
+    for (Voice* v : { song, jingle })
+        if (v && !v->lastFrame)
+        {
+            silenced |= 1u << v->player;
+            if (v->fromStart.load(std::memory_order_relaxed)) atOnce |= 1u << v->player;
+        }
 
-    // The copy runs as its sound is played, however fast the game goes: whenever less than the
-    // reserve is left. After a stutter it catches up over the next few frames, and nothing of the
-    // song is lost.
-    for (int k = 0; k < MaxCatchUp && ring.size() < ReserveFrames; k++)
-    {
-        const int got = frame(frameBuffer.data(), (int) frameBuffer.size() / 2);
-        if (got > 0) ring.write(frameBuffer.data(), got);
-        bool heard = false;
-        for (int i = 0; i < got * 2 && !heard; i++)
-            heard = frameBuffer[i] > 8 || frameBuffer[i] < -8;
-        silentFrames = heard ? 0 : silentFrames + 1;
-    }
+    for (Voice* v : { song, jingle })
+        if (v)
+        {
+            const bool play = v->lastFrame || (inGame(*v) == Song::Sounding && !(v == song && jingle));
+            v->mode.store(play ? Mode::Play : Mode::Hold, std::memory_order_release);
+            if (play) run(*v, audioInterpolation);
+        }
+    watcher.mute(silenced, atOnce);
+
     // A copy that plays nothing (a song it can't follow): the game's own sound instead, until
     // the next song.
-    if (silentFrames >= SilentGiveUpFrames)
-    {
-        end();
-        gaveUp = true;
-        return;
-    }
-    active.store(playing, std::memory_order_release);
+    for (Voice** v : { &song, &jingle })
+        if (*v && (*v)->silentFrames >= ((*v)->fromStart.load(std::memory_order_relaxed) ? SilentStartGiveUpFrames : SilentGiveUpFrames))
+        {
+            gaveUp[(*v)->player] = (*v)->songId;
+            stop(*v);
+        }
 }
 
-// The second console, made ahead of time: making it takes long enough to be a stutter.
-void SteadyMusic::prepare()
+// A second console, made ahead of time: making it takes long enough to be a stutter.
+void SteadyMusic::prepare(Voice& v)
 {
-    if (!copy)
+    if (!v.copy)
     {
         NDSArgs args;
         args.ARM9BIOS = std::make_unique<ARM9BIOSImage>(live->GetARM9BIOS());
         args.ARM7BIOS = std::make_unique<ARM7BIOSImage>(live->GetARM7BIOS());
         args.JIT = std::nullopt; // (its sound processor idles most of the time: the interpreter is enough)
         args.OutputSampleRate = 48000.0;
-        copy = std::make_unique<NDS>(std::move(args), nullptr);
-        copy->Reset();
-        copy->Start();
-        interpolation = -1;
+        v.copy = std::make_unique<NDS>(std::move(args), nullptr);
+        v.copy->Reset();
+        v.copy->Start();
+        v.interpolation = -1;
     }
     if (state.empty())
         state.resize(24u << 20);
 }
 
-bool SteadyMusic::begin()
+bool SteadyMusic::begin(Voice& v, int player)
 {
-    playing = false;
-    prepare();
-
-    u32 length = 0;
-    for (int tries = 0; !length; tries++)
+    prepare(v);
+    v.player = player;
+    v.songId = watcher.songId[player];
+    v.updates = v.gameFrames = v.copyFrames = v.lastFrame = v.silentFrames = 0;
+    v.fromStart.store(watcher.age[player] <= YoungFrames, std::memory_order_release);
+    if (!take(v))
     {
+        v.player = -1;
+        return false;
+    }
+    v.start.store(v.ring.written(), std::memory_order_release);
+    return true;
+}
+
+// The game as it is now, into the copy.
+bool SteadyMusic::take(Voice& v)
+{
+    v.trackCommands = watcher.trackCommands[v.player];
+    u32 length = 0;
+    // (The songs with their own volumes: the copy is to be heard.)
+    watcher.lendVolumes(true);
+    for (int tries = 0; !length && tries < 2; tries++)
+    {
+        if (tries) state.resize(state.size() * 2);
         Savestate save(state.data(), (u32) state.size(), true);
         if (live->DoSavestate(&save) && !save.Error)
         {
             save.Finish();
             length = save.Length();
         }
-        else if (tries)
-            return false;
-        else
-            state.resize(state.size() * 2);
     }
+    watcher.lendVolumes(false);
+    if (!length)
+        return false;
 
-    NDS& n = *copy;
+    NDS& n = *v.copy;
     // (Which processor has the shared work memory, WRAMCNT: set as the game has it first, through
     // the register, so loading the state really changes the mapping.)
     const u8 wramCnt = live->ARM9Read8(0x04000247);
@@ -556,16 +598,57 @@ bool SteadyMusic::begin()
     n.ARM9Write16(0x04000304, 0);
     // (What the sound chip had mixed but not handed out belongs to the game's own sound.)
     while (n.SPU.GetOutputSize() > 0 && n.SPU.ReadOutput(frameBuffer.data(), 1024) > 0) {}
-    for (u32& c : cnt) c = 0;
-    silentFrames = 0;
-    start.store(ring.written(), std::memory_order_release);
-    playing = true;
+    // The hardware channels the game has locked for sounds it plays itself (a cry) stopped in the
+    // copy: the game stops them itself, and the copy would play on what they hold.
+    for (int ch = 0; ch < 16; ch++)
+        if (watcher.sampleChannels >> ch & 1)
+        {
+            const u32 at = 0x04000400 + ch * 16;
+            n.ARM7Write32(at, n.ARM7Read32(at) & ~(1u << 31));
+        }
     return true;
 }
 
-int SteadyMusic::frame(s16* out, int maxFrames)
+// After one of the game's frames, for a song being heard.
+void SteadyMusic::run(Voice& v, int audioInterpolation)
 {
-    NDS& n = *copy;
+    if (v.interpolation != audioInterpolation)
+    {
+        v.interpolation = audioInterpolation;
+        v.copy->SPU.SetInterpolation(static_cast<AudioInterpolation>(audioInterpolation));
+    }
+
+    // The game goes on setting up a song's tracks just after starting it, with commands the copy
+    // never hears: taken again after them, before any of it is made into sound.
+    v.updates++;
+    if (v.fromStart.load(std::memory_order_relaxed) && v.updates <= StartWait && !v.lastFrame)
+    {
+        if (v.trackCommands != watcher.trackCommands[v.player]) take(v);
+        if (v.updates < StartWait) return;
+    }
+    if (!v.lastFrame) mirrorVolumes(v);
+    else if (const u8* mine = copyPlayers(v); mine && !(mine[v.player * 0x24] & 1))
+        v.lastFrame = std::min(v.lastFrame, v.copyFrames + ReleaseFrames);
+
+    // The copy runs as its sound is played, however fast the game goes: whenever less than the
+    // reserve is left. After a stutter it catches up over the next few frames, and nothing of the
+    // song is lost.
+    for (int k = 0; k < MaxCatchUp && v.ring.size() < ReserveFrames && (!v.lastFrame || v.copyFrames < v.lastFrame); k++)
+    {
+        const int got = frame(v, frameBuffer.data(), (int) frameBuffer.size() / 2);
+        v.copyFrames++;
+        if (got > 0) v.ring.write(frameBuffer.data(), got);
+        bool heard = false;
+        for (int i = 0; i < got * 2 && !heard; i++)
+            heard = frameBuffer[i] > 8 || frameBuffer[i] < -8;
+        // (Nor is it given up while the game itself keeps it silent.)
+        v.silentFrames = heard || watcher.gameVolume[v.player] < -500 ? 0 : v.silentFrames + 1;
+    }
+}
+
+int SteadyMusic::frame(Voice& v, s16* out, int maxFrames)
+{
+    NDS& n = *v.copy;
     // What the sound processor sends the main one, read off as the main processor would (a full
     // FIFO stalls the driver).
     for (int i = 0; i < 16 && !(n.ARM9Read16(0x04000184) & 0x100); i++) n.ARM9Read32(0x04100000);
@@ -580,57 +663,49 @@ int SteadyMusic::frame(s16* out, int maxFrames)
     return got;
 }
 
-// The game's volume for each song's player given to the copy's (the game fades songs from its
-// main processor, which the copy has not got). The copy's effect players are kept silent: it took
-// any that were sounding as it started, and the commands that stop them never reach it.
-void SteadyMusic::mirrorVolumes()
+// The driver's players in the copy's memory
+u8* SteadyMusic::copyPlayers(Voice& v)
 {
-    const u8* livePlayers = SoundCommandWatcher::idsAt(watcher.players) ? watcher.players : nullptr;
-    if (!playing || !copy || !livePlayers) return;
-    NDS& n = *copy;
+    const u8* at = SoundCommandWatcher::idsAt(watcher.players) ? watcher.players : nullptr;
+    if (!v.copy || !at) return nullptr;
+    NDS& n = *v.copy;
     const struct { const u8* from; u8* to; size_t size; } where[] = {
         { live->ARM7WRAM, n.ARM7WRAM, live->ARM7WRAMSize }, { live->SharedWRAM, n.SharedWRAM, live->SharedWRAMSize },
         { live->MainRAM, n.MainRAM, (size_t) live->MainRAMMask + 1 } };
     for (const auto& w : where)
+        if (w.from && w.to && at >= w.from && at + 16 * 0x24 <= w.from + w.size)
+        {
+            u8* mine = w.to + (at - w.from);
+            return SoundCommandWatcher::idsAt(mine) ? mine : nullptr;
+        }
+    return nullptr;
+}
+
+// The game's volume for the song's player given to the copy's (the game fades songs from its
+// main processor, which the copy has not got). The copy's other players are kept silent: it took
+// any that were sounding as it started, and the commands that stop them never reach it.
+void SteadyMusic::mirrorVolumes(Voice& v)
+{
+    u8* mine = copyPlayers(v);
+    if (!mine) return;
+    const u8* theirs = watcher.players;
+    const s16 silent = -32768;
+    for (int p = 0; p < 16; p++)
     {
-        if (!w.from || !w.to || livePlayers < w.from || livePlayers + 16 * 0x24 > w.from + w.size) continue;
-        u8* mine = w.to + (livePlayers - w.from);
-        const s16 silent = -32768;
-        for (int p = 0; p < 16; p++)
+        u8* volume = mine + p * 0x24 + 6;
+        if (p != v.player)
         {
-            if (watcher.musicOn >> p & 1)
-                // (The player's own volume byte too: a song brought in slowly by the game
-                // otherwise stayed at its starting volume in the copy.)
-                mine[p * 0x24 + 5] = livePlayers[p * 0x24 + 5];
-            if (watcher.mutedPlayers >> p & 1)
-                memcpy(mine + p * 0x24 + 6, &watcher.gameVolume[p], 2);
-            else if (watcher.musicOn >> p & 1)
-                memcpy(mine + p * 0x24 + 6, livePlayers + p * 0x24 + 6, 2);
-            else if (SoundCommandWatcher::playerTracks(mine, p) < 4)
-                memcpy(mine + p * 0x24 + 6, &silent, 2);
+            memcpy(volume, &silent, 2);
+            continue;
         }
-        return;
+        // (The player's own volume byte too: a song brought in slowly by the game
+        // otherwise stayed at its starting volume in the copy.)
+        mine[p * 0x24 + 5] = theirs[p * 0x24 + 5];
+        if (watcher.mutedPlayers >> p & 1)
+            memcpy(volume, &watcher.gameVolume[p], 2);
+        else
+            memcpy(volume, theirs + p * 0x24 + 6, 2);
     }
-}
-
-// The hardware channels the game has locked for sounds it plays itself (a cry) stopped in the
-// copy: the game stops them itself, and the copy would play on what they hold.
-void SteadyMusic::quietChannels(u32 channels)
-{
-    if (!playing || !copy) return;
-    for (int ch = 0; ch < 16; ch++)
-        if (channels >> ch & 1)
-        {
-            const u32 at = 0x04000400 + ch * 16;
-            copy->ARM7Write32(at, copy->ARM7Read32(at) & ~(1u << 31));
-        }
-}
-
-void SteadyMusic::end()
-{
-    watcher.setMuted(false);
-    playing = false;
-    active.store(false, std::memory_order_release);
 }
 
 }

@@ -52,9 +52,7 @@ public:
     int readAudioOutput(s16* buffer, int length);
     int getAudioOutputSize();
     void setAudioOutputSkew(double skew);
-    bool isSteadyMusicActive() { return steadyMusic.isActive(); }
-    StereoRing& steadyMusicOutput() { return steadyMusic.output(); }
-    u64 steadyMusicStart() { return steadyMusic.songStart(); }
+    SteadyMusic::Voice& steadyMusicVoice(int i) { return steadyMusic.voice(i); }
     bool takeScreenshot();
     void loadCheats(std::list<Cheat> cheats);
     int sendNetPacket(u8* data, int length);
